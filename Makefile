@@ -293,6 +293,7 @@ test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/classify_x86 $(BUILD)/dbt_differe
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_bsd_control_messages.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_sndbuf_zero.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_adapters_without_dns.py
+	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_link_types.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_lookup_misses.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_root_directory.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_pad_notice.py
