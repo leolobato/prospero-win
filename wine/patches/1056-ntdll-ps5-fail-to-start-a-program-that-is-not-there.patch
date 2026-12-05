@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 5 Dec 2026 09:00:00 +0100
+Subject: [PATCH] ntdll: Fail to start a program that is not there on PS5.
+
+On Windows, CreateProcess fails with ERROR_FILE_NOT_FOUND when the
+program it names doesn't exist, and a game that only tries to start a
+helper carries on. Fallout Tactics' BOS.exe starts "reg32.exe FALSE",
+a program some copies of the game don't ship, and waits for it.
+
+On a PS5 NtCreateUserProcess never opened the image: when the title
+runs a launcher's next program, the exec chain recorded the missing
+program, the launcher that waited for it was ended, and the title then
+refused to run a program that isn't there. Without the chain, the
+refused note named it as a program that couldn't start.
+
+Look the image up first, as the loader would, and fail as it would: with
+the lookup's status (STATUS_OBJECT_NAME_NOT_FOUND or
+STATUS_OBJECT_PATH_NOT_FOUND, so the caller gets ERROR_FILE_NOT_FOUND or
+ERROR_PATH_NOT_FOUND), or STATUS_ACCESS_DENIED for a folder. Programs
+under C:\windows are left alone, since Wine's builtins need no file on
+disk.
+---
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 89fc7bd..d4c65b9 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -913,6 +913,46 @@ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handl
+              debugstr_wn( args, args_len ), debugstr_us( &params->CurrentDirectory.DosPath ) );
+     return STATUS_SUCCESS;
+ }
++
++/* Windows fails CreateProcess for a program that isn't there, before
++ * anything starts, and a game that only tries one carries on. Look for the
++ * file first, as the loader would, and fail as it would (with the lookup's
++ * status, or access denied for a folder), so neither the chain request nor
++ * the refused note names a program that can't run. Programs under C:\windows
++ * are left alone: Wine has builtins without a file on disk. */
++static NTSTATUS ps5_find_image( const RTL_USER_PROCESS_PARAMETERS *params, PS_ATTRIBUTE_LIST *ps_attr )
++{
++    static const WCHAR windir[] = {'c',':','\\','w','i','n','d','o','w','s','\\'};
++    const WCHAR *image = params->ImagePathName.Buffer;
++    DWORD image_len = params->ImagePathName.Length / sizeof(WCHAR);
++    SIZE_T i, attr_count = (ps_attr->TotalLength - sizeof(ps_attr->TotalLength)) / sizeof(PS_ATTRIBUTE);
++    UNICODE_STRING path = {0};
++    OBJECT_ATTRIBUTES attr;
++    FILE_BASIC_INFORMATION info;
++    NTSTATUS status;
++
++    if (image && image_len > ARRAY_SIZE(windir))
++    {
++        for (i = 0; i < ARRAY_SIZE(windir); i++) if (towlower( image[i] ) != windir[i]) break;
++        if (i == ARRAY_SIZE(windir)) return STATUS_SUCCESS;
++    }
++    for (i = 0; i < attr_count; i++)
++    {
++        if (ps_attr->Attributes[i].Attribute != PS_ATTRIBUTE_IMAGE_NAME) continue;
++        path.Length = path.MaximumLength = ps_attr->Attributes[i].Size;
++        path.Buffer = ps_attr->Attributes[i].ValuePtr;
++    }
++    if (!path.Buffer || !path.Length) return STATUS_SUCCESS;
++    InitializeObjectAttributes( &attr, &path, OBJ_CASE_INSENSITIVE, 0, 0 );
++    status = NtQueryAttributesFile( &attr, &info );
++    /* A folder named like a program can't run either. */
++    if (!status && (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) status = STATUS_ACCESS_DENIED;
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND)
++        MESSAGE( "wine: PS5 cannot start %s (no such file)\n", debugstr_us( &params->ImagePathName ) );
++    else if (status)
++        MESSAGE( "wine: PS5 cannot start %s (status %#x)\n", debugstr_us( &params->ImagePathName ), (int)status );
++    return status;
++}
+ #endif
+ 
+ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
+@@ -946,7 +986,9 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
+ #ifdef __PROSPERO__
+     /* A PS5 title is a single process: it can neither fork nor exec, so
+      * Windows process creation fails cleanly instead of spawning a loader,
+-     * unless the title runs the program next (ps5_exec_chain). */
++     * unless the title runs the program next (ps5_exec_chain). A program
++     * that isn't there fails as it does on Windows (ps5_find_image). */
++    if ((status = ps5_find_image( params, ps_attr ))) return status;
+     if (!(status = ps5_exec_chain( process_handle_ptr, thread_handle_ptr, params, ps_attr )))
+         return STATUS_SUCCESS;
+     TRACE( "process creation is not supported on PS5\n" );
