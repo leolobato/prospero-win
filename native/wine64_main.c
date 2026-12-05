@@ -2395,7 +2395,8 @@ int main(int argc, char **argv)
             input_status = PW_OK;
             needs_xinput = is_pad_mode(game_input.mode);
             needs_playstation = game_input.mode == PW_GAME_INPUT_PLAYSTATION;
-            /* Starting through a launcher: its preset until it starts the game.
+            /* Starting through a launcher: its preset until it starts the game
+             * (after = N: the program the chain runs after N is the launcher).
              * Either may be swapped in later, so a controller either one needs
              * is set up from the start, and stays idle under the other. With
              * chain = off there is no launcher: the game starts on its own
@@ -2409,15 +2410,16 @@ int main(int argc, char **argv)
                 input_label = game->game_label;
                 other_label = game->launcher_label;
                 pw_input_switch_init(&input_switch, PW_PAD_PS5_TOUCHPAD);
-                if (!exec_chain_depth && !game->launcher_chain_off) {
+                if (pw_game_launcher_input_at(game, exec_chain_depth)) {
                     PwGameInput swap = game_input;
                     game_input = other_input;
                     other_input = swap;
                     input_label = game->launcher_label;
                     other_label = game->game_label;
                 }
-                PS5LOG_LOG("PW_WINE64 launcher mode chain=%u%s preset=%s controller=%d", exec_chain_depth,
-                           game->launcher_chain_off ? " (off)" : "", input_label[0] ? input_label : "-", needs_xinput);
+                PS5LOG_LOG("PW_WINE64 launcher mode chain=%u%s after=%u preset=%s controller=%d", exec_chain_depth,
+                           game->launcher_chain_off ? " (off)" : "", game->launcher_after,
+                           input_label[0] ? input_label : "-", needs_xinput);
             }
         } else {
             input_status = pw_wine_library_input(game, library_root, &game_input);

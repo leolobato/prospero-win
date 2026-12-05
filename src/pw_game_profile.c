@@ -750,7 +750,7 @@ static int section_of(const uint8_t *begin, const uint8_t *end)
            is(begin, (size_t)(end - begin), "environment") ? SECTION_ENVIRONMENT : -1;
 }
 
-/* [launcher]: label and game_label, chain = off, or a line as in [input]. */
+/* [launcher]: label and game_label, chain = off, after = N, or a line as in [input]. */
 static int launcher_field(PwGameProfile *profile, const uint8_t *key, size_t key_length,
                           const uint8_t *v, size_t n)
 {
@@ -760,6 +760,12 @@ static int launcher_field(PwGameProfile *profile, const uint8_t *key, size_t key
     if (is(key, key_length, "chain")) {
         if (profile->launcher_chain_off || !is(v, n, "off")) return PW_ERR_MALFORMED;
         profile->launcher_chain_off = 1;
+        return PW_OK;
+    }
+    if (is(key, key_length, "after")) {
+        if (profile->launcher_after || n != 1 || v[0] < '1' || v[0] > '0' + PW_GAME_LAUNCHER_AFTER_MAX)
+            return PW_ERR_MALFORMED;
+        profile->launcher_after = (unsigned)(v[0] - '0');
         return PW_OK;
     }
     if (!label) return input_field(&profile->launcher_input, key, key_length, v, n, 0, 1);
@@ -1092,6 +1098,8 @@ static int parse_sections(const uint8_t *bytes, size_t length, PwGameProfile *pr
     if (input_only ? !(seen_sections & (1u << SECTION_INPUT)) :
         !(seen_sections & (1u << SECTION_APPLICATION)))
         return PW_ERR_MALFORMED;
+    /* [launcher] after = N needs the chain. */
+    if (profile && profile->launcher_after && profile->launcher_chain_off) return PW_ERR_MALFORMED;
     /* [helper] names its program. */
     if (profile && profile->has_helper && !profile->helper_program[0]) return PW_ERR_MALFORMED;
     /* [steam] names the folder. */
@@ -1109,6 +1117,11 @@ size_t pw_game_runtime_env(const PwGameRuntime *runtime, PwGameEnv *env)
     if (runtime->system_locale) env[count++] = (PwGameEnv){ "LC_CTYPE", runtime->system_locale };
     if (runtime->user_locale) env[count++] = (PwGameEnv){ "LC_MESSAGES", runtime->user_locale };
     return count;
+}
+
+int pw_game_launcher_input_at(const PwGameProfile *profile, unsigned depth)
+{
+    return profile && profile->has_launcher && !profile->launcher_chain_off && depth == profile->launcher_after;
 }
 
 int pw_game_profile_version(const PwGameProfile *profile)

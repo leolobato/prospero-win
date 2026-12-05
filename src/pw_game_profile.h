@@ -80,6 +80,10 @@
  *   chain = off            ; no exec chain: the game starts on [input], and
  *                          ; these lines are only what holding the touchpad
  *                          ; swaps to (for menus a controller can't use)
+ *   after = 1              ; the launcher is not the first program but the one
+ *                          ; the chain runs after N programs (1-3; capability
+ *                          ; launcher-after): those before it, a starter that
+ *                          ; only starts the launcher, use [input] as well
  *
  *   [helper]               ; a second program beside the game, in a local
  *                          ; process on the same Wine server (off without
@@ -196,6 +200,7 @@ enum {
     PW_GAME_DEBUG_ENV_MAX = 5, PW_GAME_DEBUG_ENV_NAME = 48, PW_GAME_DEBUG_ENV_VALUE = 96,
     PW_GAME_ENVIRONMENT_MAX = 8, PW_GAME_ENVIRONMENT_NAME = 64, PW_GAME_ENVIRONMENT_VALUE = 128,
     PW_GAME_LABEL_CAPACITY = 32,
+    PW_GAME_LAUNCHER_AFTER_MAX = 3,
     PW_GAME_HELPER_PATH_CAPACITY = 260,
     PW_GAME_HELPER_WAIT_DEFAULT = 30, PW_GAME_HELPER_WAIT_MAX = 120,
 };
@@ -352,7 +357,8 @@ typedef struct PwGameProfile {
     PwGameInput input;          /* this profile's own [input] lines */
     int has_launcher;           /* [launcher]: starts through a launcher */
     int launcher_chain_off;     /* [launcher] chain = off: only the touchpad switch, the game starts on [input] */
-    PwGameInput launcher_input; /* [launcher]: the first program's input */
+    unsigned launcher_after;    /* [launcher] after = N: the launcher is the program the chain runs after N, 0 the first */
+    PwGameInput launcher_input; /* [launcher]: the launcher's input */
     char launcher_label[PW_GAME_LABEL_CAPACITY], game_label[PW_GAME_LABEL_CAPACITY];
     int has_helper;             /* [helper]: a second program beside the game */
     char helper_program[PW_GAME_HELPER_PATH_CAPACITY];  /* a Windows path */
@@ -382,6 +388,10 @@ int pw_game_profile_parse(const uint8_t *bytes, size_t length, PwGameProfile *pr
  * its frequency is measured at launch (src/pw_tsc_calibrate.h), and the
  * title adds up to PW_GAME_CLOCK_ENV_MAX variables itself. */
 size_t pw_game_runtime_env(const PwGameRuntime *runtime, PwGameEnv *env);
+/* Whether the program a title starts at exec-chain depth `depth` (0 for the
+ * profile's executable) is the launcher, which starts on the [launcher] lines:
+ * the program after `after` others, with [launcher] and its chain on. */
+int pw_game_launcher_input_at(const PwGameProfile *profile, unsigned depth);
 /* The profile's version, 1 when it has no [runtime] version line. */
 int pw_game_profile_version(const PwGameProfile *profile);
 /* The variables that keep a version 1 profile's defaults on a newer driver,

@@ -427,6 +427,23 @@ static void test_version(void)
     assert(parse(APP "[launcher]\nchain = on\n", &p) == PW_ERR_MALFORMED);
     assert(parse(APP "[launcher]\nchain = off\nchain = off\n", &p) == PW_ERR_MALFORMED);
     assert(parse(APP "[input]\nchain = off\n", &p) != PW_OK);
+    /* after = N: the launcher is the program the chain runs after N (1-3), once, never with chain = off. */
+    assert(parse(APP "[launcher]\nlabel = Mouse\n", &p) == PW_OK && !p.launcher_after);
+    assert(pw_game_launcher_input_at(&p, 0) && !pw_game_launcher_input_at(&p, 1));
+    assert(parse(APP "[launcher]\nafter = 1\nlabel = Mouse\nmode = keyboard\n", &p) == PW_OK && p.launcher_after == 1);
+    assert(!pw_game_launcher_input_at(&p, 0) && pw_game_launcher_input_at(&p, 1) && !pw_game_launcher_input_at(&p, 2));
+    assert(parse(APP "[launcher]\nafter = 3\n", &p) == PW_OK && pw_game_launcher_input_at(&p, 3));
+    assert(parse(APP "[launcher]\nafter = 0\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nafter = 4\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nafter = 12\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nafter =\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nafter = 1\nafter = 1\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nafter = 1\nchain = off\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain = off\nafter = 1\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[input]\nafter = 1\n", &p) != PW_OK);
+    /* chain = off, or no [launcher]: no program starts on the launcher's lines. */
+    assert(parse(APP "[launcher]\nchain = off\n", &p) == PW_OK && !pw_game_launcher_input_at(&p, 0));
+    assert(parse(APP, &p) == PW_OK && !pw_game_launcher_input_at(&p, 0));
     /* [helper]: a second program beside the game; off without the section. */
     assert(parse(APP, &p) == PW_OK && !p.has_helper && !p.helper_program[0]);
     assert(parse(APP "[helper]\nprogram = C:\\Tools\\service.exe\nready = tools/service.ready\nwait = 45\n", &p) == PW_OK);
