@@ -372,6 +372,18 @@ uint32_t pw_wine_pads_wanted(void)
     return wanted;
 }
 
+/* No lock: the driver sets it as windows change and the title reads it
+ * every tick. */
+static int dialog_up;
+void pw_wine_set_dialog(int up)
+{
+    __atomic_store_n(&dialog_up,up!=0,__ATOMIC_RELAXED);
+}
+int pw_wine_dialog(void)
+{
+    return __atomic_load_n(&dialog_up,__ATOMIC_RELAXED);
+}
+
 void pw_wine_set_menu(const struct pw_title_menu *menu)
 {
     struct pw_title_menu next={.version=PW_TITLE_MENU_VERSION};

@@ -378,6 +378,21 @@ static void test_invite(void)
     pw_wine_set_invite(0);
 }
 
+static void test_dialog(void)
+{
+    /* Nothing up until the driver says so; it says either way, any times. */
+    assert(pw_wine_dialog()==0);
+    pw_wine_set_dialog(1);
+    assert(pw_wine_dialog()==1);
+    pw_wine_set_dialog(1);
+    assert(pw_wine_dialog()==1);
+    pw_wine_set_dialog(0);
+    assert(pw_wine_dialog()==0);
+    pw_wine_set_dialog(7);
+    assert(pw_wine_dialog()==1);
+    pw_wine_set_dialog(0);
+}
+
 int main(void)
 {
     uint32_t frame[4*3];
@@ -612,5 +627,6 @@ int main(void)
     test_menu();
     test_notify();
     test_invite();
+    test_dialog();
     return 0;
 }

@@ -1,0 +1,297 @@
+ dlls/win32u/ps5drv.c | 64 +++++++++++++++++++++++++++++-----------------------
+ 1 file changed, 36 insertions(+), 28 deletions(-)
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 6 Dec 2026 23:55:00 +0100
+Subject: [PATCH] win32u: Show a PS5 dialog box over a window whose swapchain
+ presents.
+
+A game's message box stayed out of sight while its loading screen went on
+drawing, and the game waited on it for good. Vulkan frames reach the
+screen without the user driver, and the title shows the driver's frames
+only once no swapchain has flipped for a while, so a dialog shown over a
+presenting window showed for one frame at most. The box was the top
+window and had the keyboard focus: Enter answered it, unseen.
+
+A swapchain of a window that the foreground dialog box (#32770) covers,
+above it in order and over part of it, now waits before it presents
+until the dialog goes. The output then goes idle and the desktop shows
+with the dialog on top, as on Windows. No wait when the title refused
+the frame with the dialog (a desktop larger than it takes), as the
+dialog would not show anyway. A dialog whose thread stops reading its
+messages lets the presents go on for good, as that thread may itself
+wait for one of them; another dialog still holds them.
+
+The driver also tells the title whether the foreground window is a
+dialog box (pw_wine_set_dialog), when windows are shown, hidden,
+destroyed or activated, so that under a controller preset the title can
+send it keys from the pad.
+---
+ dlls/win32u/ps5drv.c | 134 ++++++++++++++++++++++++++++++++++++++++---
+ dlls/win32u/vulkan.c |   8 +++
+ 2 files changed, 135 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/win32u/ps5drv.c b/dlls/win32u/ps5drv.c
+index 637f5a6d76..aeb412b2f3 100644
+--- a/dlls/win32u/ps5drv.c
++++ b/dlls/win32u/ps5drv.c
+@@ -76,12 +76,19 @@ struct ps5_input
+ enum { PS5_MAX_WINDOWS = 64, PS5_INPUT_BATCH = 64 };
+ /* How much of the cursor image stays in the frame at its edges. */
+ enum { PS5_CURSOR_KEEP = 8 };
++/* How often a present held behind a dialog looks again (ps5drv_vulkan_hold) */
++enum { PS5_HOLD_POLL_US = 20000 };
++/* The dialog box class, #32770 (WC_DIALOG) */
++#define DIALOG_CLASS_ATOM 32770
+ 
+ struct ps5_window
+ {
+     HWND hwnd;
+     RECT visible;           /* screen coordinates */
+     BOOL shown;
++    BOOL dialog;            /* a dialog box (#32770): a message box, a dialog's window */
++    BOOL released;          /* a dialog whose thread stopped reading messages while
++                             * presents waited for it: they no longer wait for it */
+ };
+ 
+ static int (*present_frame)( const void *bgra, UINT width, UINT height, UINT stride );
+@@ -129,6 +136,8 @@ static ULONG vulkan_tick;
+ static BOOL display_published;
+ static DWORD input_threads[PS5_MAX_WINDOWS];
+ static UINT input_thread_count;
++/* The title's pw_wine_set_dialog: whether the foreground window is a dialog box */
++static void (*set_dialog)( int up );
+ 
+ static struct ps5_window *find_window( HWND hwnd )
+ {
+@@ -204,26 +213,25 @@ static RECT view_rect(void)
+     return box;
+ }
+ 
+-/* screen_lock held */
+-static void present_screen(void)
++/* screen_lock held: TRUE when the title took the frame */
++static BOOL present_screen(void)
+ {
+     INT width, height, y;
+ 
+-    if (!present_frame) return;
++    if (!present_frame) return FALSE;
+     view = view_rect();
+     width = view.right - view.left;
+     height = view.bottom - view.top;
+     if ((!cursor_image || !frame) && width == (INT)screen_width && height == (INT)screen_height &&
+         !view.left && !view.top)
+     {
+-        present_frame( screen, screen_width, screen_height, screen_width * 4 );
+-        return;
++        return !present_frame( screen, screen_width, screen_height, screen_width * 4 );
+     }
+-    if (!frame) return;
++    if (!frame) return FALSE;
+     for (y = 0; y < height; y++)
+         memcpy( frame + y * width, screen + (view.top + y) * screen_width + view.left, width * 4 );
+     if (cursor_image) draw_cursor( frame, (POINT){view.left, view.top}, width, height );
+-    present_frame( frame, width, height, width * 4 );
++    return !present_frame( frame, width, height, width * 4 );
+ }
+ 
+ /* screen_lock held: a Vulkan swapchain presented within the last second */
+@@ -489,6 +497,43 @@ static void repaint_window( HWND hwnd )
+     NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN );
+ }
+ 
++/* Tells the title whether the foreground window is a dialog box it shows
++ * (pw_wine_set_dialog): under a controller preset nothing else answers one,
++ * so the title then sends its keys from the pad. Under the lock, so that an
++ * older look never overwrites a newer one. */
++static void tell_dialog( HWND foreground )
++{
++    struct ps5_window *window;
++
++    if (!set_dialog) return;
++    pthread_mutex_lock( &screen_lock );
++    set_dialog( foreground && (window = find_window( foreground )) && window->shown && window->dialog );
++    pthread_mutex_unlock( &screen_lock );
++}
++
++/* screen_lock held: foreground, when it is a dialog box over top, a
++ * top-level window: shown above it in order (the top-level windows, the top
++ * one first, as list_window_children gives them), over part of it, and not
++ * released; else 0. Only the dialog the player is to answer holds presents. */
++static HWND covering_dialog( HWND top, HWND foreground, const HWND *order )
++{
++    struct ps5_window *window, *under = find_window( top );
++    RECT overlap;
++    UINT i;
++
++    if (!under || !under->shown || !order || !foreground) return 0;
++    for (i = 0; order[i] && order[i] != top; i++)
++        if (order[i] == foreground && (window = find_window( order[i] )) && window->shown && window->dialog &&
++            !window->released && intersect_rect( &overlap, &window->visible, &under->visible ))
++            return window->hwnd;
++    return 0;
++}
++
++static void ps5_ActivateWindow( HWND hwnd, HWND previous )
++{
++    tell_dialog( hwnd );
++}
++
+ static BOOL ps5_CreateWindow( HWND hwnd )
+ {
+     register_input_fd();
+@@ -501,6 +546,7 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+     struct ps5_window *window;
+     BOOL shown = (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE) &&
+                  NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window();
++    BOOL dialog = shown && get_class_long( hwnd, GCW_ATOM, FALSE ) == DIALOG_CLASS_ATOM;
+     BOOL repaint = FALSE;
+     HWND uncovered[PS5_MAX_WINDOWS];
+     UINT uncovered_count = 0, i;
+@@ -517,6 +563,7 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+         window = &windows[window_count++];
+         window->hwnd = hwnd;
+         window->shown = FALSE;
++        window->released = FALSE;
+     }
+     if (window)
+     {
+@@ -543,10 +590,12 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+         }
+         window->visible = visible;
+         window->shown = shown;
++        window->dialog = dialog;
+     }
+     pthread_mutex_unlock( &screen_lock );
+     if (repaint) repaint_window( hwnd );
+     for (i = 0; i < uncovered_count; i++) repaint_window( uncovered[i] );
++    tell_dialog( NtUserGetForegroundWindow() );
+ }
+ 
+ static void ps5_DestroyWindow( HWND hwnd )
+@@ -570,6 +619,7 @@ static void ps5_DestroyWindow( HWND hwnd )
+     }
+     pthread_mutex_unlock( &screen_lock );
+     for (i = 0; i < uncovered_count; i++) repaint_window( uncovered[i] );
++    tell_dialog( NtUserGetForegroundWindow() );
+ }
+ 
+ /* No explorer sizes the desktop the server created: make it the monitor. */
+@@ -770,6 +820,7 @@ static BOOL ps5_ProcessEvents( DWORD mask )
+          * the foreground, so keyboard input has somewhere to go */
+         NtUserSetForegroundWindow( hwnd );
+     }
++    tell_dialog( hwnd );
+     if (input_fd)
+     {
+         /* drain the wake pipe first: input posted from now on wakes again */
+@@ -997,6 +1048,73 @@ void ps5drv_vulkan_cursor( void *vulkan_handle, HWND hwnd )
+               rects.client.right - rects.client.left, rects.client.bottom - rects.client.top );
+     pthread_mutex_unlock( &screen_lock );
+ }
++
++/* see IsHungAppWindow: the window's thread has messages it has not looked at for seconds */
++static BOOL window_hung( HWND hwnd )
++{
++    BOOL ret;
++
++    SERVER_START_REQ( is_window_hung )
++    {
++        req->win = wine_server_user_handle( hwnd );
++        ret = !wine_server_call_err( req ) && reply->is_hung;
++    }
++    SERVER_END_REQ;
++    return ret;
++}
++
++/* Called before a swapchain of hwnd presents. Vulkan frames reach the screen
++ * without this driver, and the title shows this driver's frames only once no
++ * swapchain has flipped for a while (150 ms in RADV's WSI). A dialog box
++ * shown over the presenting window was therefore never seen while the game
++ * went on presenting: a message box its main thread waits on, raised while
++ * another thread draws the loading screen. The present waits here while
++ * such a dialog is there, so the output goes idle and the title shows the
++ * desktop, the dialog on top, as Windows would; it goes on once the dialog
++ * is hidden or destroyed. A dialog whose thread stops reading its messages
++ * lets the presents go, for good: that thread may be waiting on one of them
++ * (a game that draws from its window procedure while the box is up). */
++void ps5drv_vulkan_hold( HWND hwnd )
++{
++    struct ps5_window *window;
++    HWND top, dialog, *order;
++    BOOL held = FALSE;
++    UINT dialogs, i;
++
++    if (!hwnd) return;
++    for (;;)
++    {
++        pthread_mutex_lock( &screen_lock );
++        for (i = dialogs = 0; i < window_count; i++)
++            if (windows[i].shown && windows[i].dialog && !windows[i].released) dialogs++;
++        pthread_mutex_unlock( &screen_lock );
++        if (!dialogs) break;
++        top = NtUserGetAncestor( hwnd, GA_ROOT );
++        order = list_window_children( 0 );
++        pthread_mutex_lock( &screen_lock );
++        dialog = covering_dialog( top, NtUserGetForegroundWindow(), order );
++        /* A frame with the dialog in it, for the title to show once the output
++         * is idle. Without one (a frame larger than the title takes) holding
++         * would only leave the last game frame on screen. */
++        if (dialog && !held && !present_screen()) dialog = 0;
++        pthread_mutex_unlock( &screen_lock );
++        free( order );
++        if (!dialog) break;
++        if (!held) WARN( "dialog %p is over %p: its presents wait\n", dialog, hwnd );
++        held = TRUE;
++        if (window_hung( dialog ))
++        {
++            WARN( "dialog %p does not read its messages: presents go on\n", dialog );
++            /* the same dialog, if it is still there: its handle may be another's by now */
++            pthread_mutex_lock( &screen_lock );
++            if ((window = find_window( dialog )) && window->dialog) window->released = TRUE;
++            pthread_mutex_unlock( &screen_lock );
++            break;
++        }
++        usleep( PS5_HOLD_POLL_US );
++    }
++    if (held) TRACE( "presents of %p go on\n", hwnd );
++}
+ #endif
+ 
+ static BOOL ps5_GetCursorPos( POINT *pos )
+@@ -1120,6 +1238,7 @@ static const struct user_driver_funcs ps5_user_driver =
+     .pChangeDisplaySettings = ps5_ChangeDisplaySettings,
+     .pCreateWindow = ps5_CreateWindow,
+     .pCreateWindowSurface = ps5_CreateWindowSurface,
++    .pActivateWindow = ps5_ActivateWindow,
+     .pWindowPosChanged = ps5_WindowPosChanged,
+     .pDestroyWindow = ps5_DestroyWindow,
+     .pProcessEvents = ps5_ProcessEvents,
+@@ -1184,6 +1303,7 @@ void ps5_install_user_driver(void)
+         return;
+     }
+     present_frame = dlsym( RTLD_DEFAULT, "pw_wine_present" );
++    set_dialog = dlsym( RTLD_DEFAULT, "pw_wine_set_dialog" );
+     next_input = dlsym( RTLD_DEFAULT, "pw_wine_next_input" );
+     input_fd = dlsym( RTLD_DEFAULT, "pw_wine_input_fd" );
+     pad_changes = dlsym( RTLD_DEFAULT, "pw_wine_pad_changes" );
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 7f4a3950c5..e8555e7434 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2004,6 +2004,14 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         client_surface_update( surface->client );
+     }
+ 
++#ifdef WINE_PS5_USER_DRIVER
++    for (uint32_t i = 0; i < present_info->swapchainCount; i++)
++    {
++        extern void ps5drv_vulkan_hold( HWND hwnd );
++        ps5drv_vulkan_hold( swapchain_from_handle( client_swapchains[i] )->surface->hwnd );
++    }
++#endif
++
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)

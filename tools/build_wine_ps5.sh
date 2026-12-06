@@ -655,6 +655,7 @@ if [ "$prx_status" = 0 ]; then
         pw_wine_present pw_wine_next_input pw_wine_input_fd \
         pw_wine_set_pad pw_wine_rumble pw_wine_pad pw_wine_set_rumble pw_wine_set_menu pw_wine_menu pw_wine_pad_changes \
         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_rumble_peak_at pw_wine_pad_at pw_wine_pad_peek pw_wine_set_rumble_at pw_wine_pads_wanted pw_wine_pads_ask pw_wine_pad_notify \
+        pw_wine_set_dialog pw_wine_dialog \
         pw_wine_set_pad_extra pw_wine_pad_extra pw_wine_set_pad_extra_at pw_wine_pad_extra_at \
         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
         pw_wine_set_audio_input pw_wine_audio_input_available pw_wine_audio_input_open pw_wine_audio_input_read \

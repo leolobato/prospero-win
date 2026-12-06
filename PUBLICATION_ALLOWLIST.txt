@@ -353,6 +353,7 @@ tests/test_pw_wine_cwd_listing.c
 tests/test_wine_lookup_misses.py
 tests/test_wine_root_directory.py
 tests/test_wine_pad_notice.py
+tests/test_wine_dialog_hold.py
 wine/ps5/pw_wine_cwd.c
 wine/ps5/pw_wine_cwd.h
 wine/ps5/pw_wine_cwd_libc.c
@@ -899,5 +900,6 @@ wine/patches/1050-ntdll-ps5-dispatch-raw-syscalls-via-sud.patch
 wine/patches/1051-wintrust-trust-code-signing-roots-left-out-of-tls-bundles.patch
 wine/patches/1052-d3dx11-implement-d3dx11createshaderresourceviewfrommemory.patch
 wine/patches/1053-ntdll-ps5-dispatch-raw-syscalls-only-when-asked.patch
+wine/patches/1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c

@@ -54,6 +54,16 @@ int pw_wine_frame_box_take(PwWineFrameBox *box, uint64_t *seen, uint8_t *out,
 size_t pw_wine_game_inputs(const PwGameInput *input, uint32_t pressed, uint32_t released,
                            PwWineInput *out, size_t max);
 
+/* Keys that answer a dialog box (a game's message box) from the pad, for a
+ * controller preset, which sends a dialog nothing: Cross is Enter (the
+ * focused or default button), Circle Escape (cancel, or close), the D-pad's
+ * right and down Tab and its left and up Shift+Tab (the next or previous
+ * button). A press and its release for each button in pressed, in that
+ * order. Returns how many were written: at most max, never half a key. */
+size_t pw_wine_dialog_keys(uint32_t pressed, PwWineInput *out, size_t max);
+/* The DualSense buttons pw_wine_dialog_keys answers: Cross, Circle, the D-pad */
+#define PW_WINE_DIALOG_BUTTONS (0x4000u | 0x2000u | 0x10u | 0x20u | 0x40u | 0x80u)
+
 /* Digital key emulation for one analog stick. Direction bits are retained
  * across frames so key-down is sent only on a threshold crossing, and every
  * held direction is released when the controller disconnects.

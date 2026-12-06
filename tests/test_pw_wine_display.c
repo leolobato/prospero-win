@@ -641,6 +641,51 @@ static void test_backlog(void)
     assert(pw_wine_post_inputs(&backlog, NULL, 0, post_into_queue, &refused) == 2 && !backlog.count && refused == 0);
 }
 
+static void expect_key(const PwWineInput *e, uint32_t vk, uint32_t down)
+{
+    assert(e->type == PW_WINE_INPUT_KEY && e->code == vk && e->down == down && !e->x && !e->y);
+}
+
+static void test_dialog_keys(void)
+{
+    PwWineInput out[16];
+
+    /* nothing pressed, or a button a dialog does not take (Square, Options) */
+    assert(pw_wine_dialog_keys(0, out, 16) == 0);
+    assert(pw_wine_dialog_keys(0x8000u | 0x8u, out, 16) == 0);
+    assert(pw_wine_dialog_keys(0x4000u, NULL, 16) == 0);
+    /* Cross: Enter, down then up */
+    assert(pw_wine_dialog_keys(0x4000u, out, 16) == 2);
+    expect_key(&out[0], 0x0d, 1);
+    expect_key(&out[1], 0x0d, 0);
+    /* Circle: Escape */
+    assert(pw_wine_dialog_keys(0x2000u, out, 16) == 2);
+    expect_key(&out[0], 0x1b, 1);
+    expect_key(&out[1], 0x1b, 0);
+    /* right and down: Tab; left and up: Shift+Tab, Shift around the Tab */
+    assert(pw_wine_dialog_keys(0x20u, out, 16) == 2 && out[0].code == 0x09 && out[1].code == 0x09);
+    assert(pw_wine_dialog_keys(0x40u, out, 16) == 2 && out[0].code == 0x09);
+    assert(pw_wine_dialog_keys(0x80u, out, 16) == 4);
+    expect_key(&out[0], 0x10, 1);
+    expect_key(&out[1], 0x09, 1);
+    expect_key(&out[2], 0x09, 0);
+    expect_key(&out[3], 0x10, 0);
+    assert(pw_wine_dialog_keys(0x10u, out, 16) == 4 && out[1].code == 0x09 && out[0].code == 0x10);
+    /* several at once, in order: Cross, Circle, then the D-pad */
+    assert(pw_wine_dialog_keys(0x4000u | 0x2000u | 0x80u, out, 16) == 8);
+    expect_key(&out[0], 0x0d, 1);
+    expect_key(&out[2], 0x1b, 1);
+    expect_key(&out[4], 0x10, 1);
+    expect_key(&out[7], 0x10, 0);
+    /* the mask is exactly the buttons that send keys */
+    assert(pw_wine_dialog_keys(PW_WINE_DIALOG_BUTTONS, out, 16) == 16);
+    assert(pw_wine_dialog_keys(~PW_WINE_DIALOG_BUTTONS, out, 16) == 0);
+    /* no room for a whole key: none of it */
+    assert(pw_wine_dialog_keys(0x4000u, out, 1) == 0);
+    assert(pw_wine_dialog_keys(0x4000u | 0x80u, out, 5) == 2);
+    assert(pw_wine_dialog_keys(0x80u, out, 3) == 0);
+}
+
 int main(void)
 {
     test_frames();
@@ -656,6 +701,7 @@ int main(void)
     test_pad_until_first();
     test_script_pad();
     test_backlog();
+    test_dialog_keys();
     printf("wine display passed: frame box copy, newest frame, refusals, concurrent put/take, "
            "profile bindings to keys and mouse buttons, stick pointer, a stick driving the direction keys, resized frames, "
            "DualSense as XInput, bound buttons off the controller, scripted controller added to it, "

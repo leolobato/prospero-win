@@ -95,6 +95,33 @@ size_t pw_wine_game_inputs(const PwGameInput *input, uint32_t pressed, uint32_t 
     return add_edges(input, pressed, 1, out, used, max);
 }
 
+size_t pw_wine_dialog_keys(uint32_t pressed, PwWineInput *out, size_t max)
+{
+    enum { VK_TAB = 0x09, VK_RETURN = 0x0d, VK_SHIFT = 0x10, VK_ESCAPE = 0x1b };
+    static const struct { uint32_t button; uint8_t key, shift; } keys[] = {
+        { 0x4000u, VK_RETURN, 0 },  /* Cross */
+        { 0x2000u, VK_ESCAPE, 0 },  /* Circle */
+        { 0x20u, VK_TAB, 0 },       /* right */
+        { 0x40u, VK_TAB, 0 },       /* down */
+        { 0x80u, VK_TAB, 1 },       /* left */
+        { 0x10u, VK_TAB, 1 },       /* up */
+    };
+    size_t used = 0;
+
+    if (!out) return 0;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const size_t need = keys[i].shift ? 4 : 2;
+
+        if (!(pressed & keys[i].button)) continue;
+        if (max - used < need) break;
+        if (keys[i].shift) out[used++] = (PwWineInput){ PW_WINE_INPUT_KEY, VK_SHIFT, 0, 0, 1 };
+        out[used++] = (PwWineInput){ PW_WINE_INPUT_KEY, keys[i].key, 0, 0, 1 };
+        out[used++] = (PwWineInput){ PW_WINE_INPUT_KEY, keys[i].key, 0, 0, 0 };
+        if (keys[i].shift) out[used++] = (PwWineInput){ PW_WINE_INPUT_KEY, VK_SHIFT, 0, 0, 0 };
+    }
+    return used;
+}
+
 enum { KEY_STICK_UP = 1u << 0, KEY_STICK_DOWN = 1u << 1,
        KEY_STICK_LEFT = 1u << 2, KEY_STICK_RIGHT = 1u << 3 };
 

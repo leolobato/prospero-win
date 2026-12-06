@@ -199,6 +199,11 @@ void pw_wine_pads_ask(uint32_t mask);
 /* Tell the game's windows that the controllers changed, as a connection does. */
 void pw_wine_pad_notify(void);
 void pw_wine_set_rumble_at(uint32_t index,uint32_t left,uint32_t right);
+/* The PS5 user driver says whether a dialog box (a message box) is the
+ * game's foreground window; under a controller preset the title then
+ * answers it with keys, as nothing else would. 0 until the driver says. */
+void pw_wine_set_dialog(int up);
+int pw_wine_dialog(void);
 /* 1 when the title set an audio sink: the audio driver offers its device
  * only then. */
 int pw_wine_audio_available(void);

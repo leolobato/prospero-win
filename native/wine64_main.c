@@ -2148,6 +2148,9 @@ int main(int argc, char **argv)
     PwWineKeyboardStick keyboard_stick_state = { 0 };
     int keyboard_stick_wait = 0;    /* after a controls swap: until the stick is back at rest */
     int (*post_input)(const PwWineInput *) = NULL;
+    /* 1 while a dialog box is the game's foreground window (Wine's PS5 user driver says so) */
+    int (*dialog_up)(void) = NULL;
+    int dialog_seen = 0;
     void (*set_pad)(const PwWinePad *) = NULL;
     /* playstation mode: the touchpad and Share, beside the gamepad */
     void (*set_pad_extra)(const PwWinePadExtra *) = NULL;
@@ -2700,6 +2703,7 @@ int main(int argc, char **argv)
             (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_present_sink");
         post_input = (int (*)(const PwWineInput *))
             (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_post_input");
+        dialog_up = (int (*)(void))(uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_dialog");
         /* xinput mode: the DualSense is also the game's XInput controller
          * 0, read by Wine's xinput (patch 0470); bindings still apply. In
          * playstation mode winebus reads the same state and the extras
@@ -3420,11 +3424,29 @@ int main(int argc, char **argv)
                                           post_input, &dropped);
             refused += dropped;
         }
+        /* A dialog box the game waits on (a message box) shows over its
+         * frames (Wine patch 1057), also before the game has shown anything:
+         * it is content, and the spinner must not hide it. */
+        const int dialog = dialog_up && dialog_up();
+        const int dialog_keys = dialog && pad_read && is_pad_mode(game_input.mode) && !others_idle;
+        if (dialog != dialog_seen) {
+            PS5LOG_LOG("PW_WINE64 dialog box %s keys=%d", dialog ? "up" : "gone", dialog_keys);
+            dialog_seen = dialog;
+        }
+        if (dialog) loading_done(&loading, "dialog");
         if (pad_read) {
+            /* Under a controller preset nothing would answer the dialog, so
+             * Cross, Circle and the D-pad send its keys while it is the
+             * game's foreground window, and not their bindings as well. The
+             * controller goes on; the game waits on the box. */
+            const uint32_t dialog_buttons = dialog_keys ? PW_WINE_DIALOG_BUTTONS : 0;
             size_t count = game_input.map.on ? 0 :
-                           pw_wine_game_inputs(&game_input, seen->core.pressed_edges,
+                           pw_wine_game_inputs(&game_input, seen->core.pressed_edges & ~dialog_buttons,
                                                seen->core.released_edges, events,
                                                sizeof(events) / sizeof(events[0]) - 5);
+            if (dialog_keys)
+                count += pw_wine_dialog_keys(seen->core.pressed_edges, &events[count],
+                                             sizeof(events) / sizeof(events[0]) - 5 - count);
             /* [input] keyboard_stick: one stick drives the four direction
              * keys (WASD by default), for games that read the keyboard for
              * movement and cannot use a stick axis. */
