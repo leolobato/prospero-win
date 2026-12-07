@@ -722,6 +722,8 @@ src/pw_title_launch.c
 src/pw_title_launch.h
 src/pw_title_publication.c
 src/pw_title_publication.h
+src/pw_title_runtime.c
+src/pw_title_runtime.h
 src/pw_title_session.c
 src/pw_title_session.h
 tests/lab/pw_hid_ds4.c
@@ -734,6 +736,7 @@ tests/test_pw_title_id.c
 tests/test_pw_title_sandbox.c
 tests/test_pw_title_launch.c
 tests/test_pw_title_publication.c
+tests/test_pw_title_runtime.c
 tests/test_pw_title_publication_native.c
 tests/test_pw_title_session.c
 third_party/mbedtls-publication/LICENSE

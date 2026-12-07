@@ -37,6 +37,7 @@
 #include "../src/pw_script_input.h"
 #include "../src/pw_title_launch.h"
 #include "../src/pw_title_id.h"
+#include "../src/pw_title_runtime.h"
 #include "../src/pw_title_sandbox.h"
 #include "../src/pw_title_session.h"
 #include "../src/pw_wine_launch.h"
@@ -124,12 +125,16 @@ static int kernel_title_id(char *title, size_t size)
 
 /* Where the title's Wine runtime can be seen: /app0 inside the sandbox;
  * once /data is granted the process sees the real root, where /app0 does
- * not exist (measured), and the sandbox's view of app0 is used instead. */
+ * not exist (measured), and the sandbox's view of app0 is used instead.
+ * A title that names a shared runtime folder (pw_title_runtime.h) loads
+ * every part from that folder alone: select_runtime_root. */
 #define PW_WINE64_RUNTIME "/win/wine/lib/wine/x86_64-unix"
 /* Its 64-bit PE modules, among them the WoW64 CPU backends. */
 #define PW_WINE64_PE_RUNTIME "/win/wine/lib/wine/x86_64-windows"
 static char sandbox_app0[PW_TITLE_SANDBOX_PATH_SIZE];
-static const char *const runtime_roots[] = { "/app0", sandbox_app0 };
+static const char *runtime_roots[2] = { "/app0", sandbox_app0 };
+static size_t runtime_root_count = 2;
+static char shared_runtime_root[PW_TITLE_RUNTIME_ROOT_MAX];
 /* The title's data: profiles/, input/, prefix/ and prefixes/<name>. */
 #ifndef PW_WINE64_ROOT_DATA
 #define PW_WINE64_ROOT_DATA "/data/prospero-win"            /* when /data is granted */
@@ -475,6 +480,55 @@ static int load_title_descriptor(char *error, size_t error_size)
         return -1;
     title_launch = title_descriptor.launch;
     return 1;
+}
+
+/* Read /app0/runtime-root while /app0 is still visible. A missing file
+ * leaves the title on its own win/; a refused one is logged and ignored. */
+static void load_runtime_root(void)
+{
+    char bytes[PW_TITLE_RUNTIME_ROOT_MAX + 1];
+    ssize_t got = -1;
+    int fd = open(PW_TITLE_RUNTIME_ROOT_FILE, O_RDONLY);
+
+    if (fd < 0) {
+        if (errno != ENOENT) PS5LOG_LOG("PW_WINE64 runtime root unreadable errno=%d", errno);
+        return;
+    }
+    /* To the end of the file, bounded: a short or interrupted read never
+     * passes part of the path on. */
+    got = 0;
+    for (;;) {
+        ssize_t n = read(fd, bytes + got, sizeof(bytes) - (size_t)got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { got = -1; break; }
+        if (n == 0) break;
+        got += n;
+        if ((size_t)got == sizeof(bytes)) break;  /* too long: the parser refuses it */
+    }
+    close(fd);
+    if (got < 0 || pw_title_runtime_root_parse(bytes, (size_t)got, shared_runtime_root,
+                                               sizeof(shared_runtime_root)) != 0)
+        PS5LOG_LOG("PW_WINE64 runtime root refused bytes=%zd", got);
+}
+
+/* After the /data grant: a named folder that holds Wine becomes the only
+ * runtime root, so no part comes from an older win/ the title may still
+ * carry. Otherwise the title keeps its own win/. */
+static void select_runtime_root(void)
+{
+    char path[PW_TITLE_RUNTIME_ROOT_MAX + sizeof(PW_WINE64_RUNTIME "/ntdll.prx")];
+    struct stat st;
+
+    if (!shared_runtime_root[0]) return;
+    snprintf(path, sizeof(path), "%s" PW_WINE64_RUNTIME "/ntdll.prx", shared_runtime_root);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        PS5LOG_LOG("PW_WINE64 runtime root=%s unusable errno=%d: using the title's own", shared_runtime_root,
+                   errno);
+        return;
+    }
+    runtime_roots[0] = shared_runtime_root;
+    runtime_root_count = 1;
+    PS5LOG_LOG("PW_WINE64 runtime root=%s", shared_runtime_root);
 }
 
 /* Registered before admission: every normal exit retains the reader lease
@@ -2219,6 +2273,7 @@ int main(int argc, char **argv)
         return 1;
     }
     per_game_mode = status == 1;
+    load_runtime_root();
     /* The private umask is set after the data grant (see open_library): the
      * libkernel gateway it uses is not resolvable before it. */
     if (per_game_mode && per_game_argument(argc, argv, title_error, sizeof(title_error)) != 0) {
@@ -2236,6 +2291,7 @@ int main(int argc, char **argv)
 
         PS5LOG_LOG("PW_WINE64 sandbox app0=%s found=%u", sandbox_app0, sandboxes);
         status = library_status;
+        if (status == 0) select_runtime_root();
     }
     if (status != 0) {
         PS5LOG_LOG("PW_WINE64 startup blocked reason=%s",
@@ -2460,7 +2516,7 @@ int main(int argc, char **argv)
         if (game->app.graphics == PW_APP_GRAPHICS_ZINK) {
             int provider_status = PW_ERR_NOT_FOUND;
             unsigned copied = 0;
-            for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+            for (size_t i = 0; i < runtime_root_count; i++) {
                 char provider[512];
                 int length = snprintf(provider, sizeof(provider), "%s/win/mesa-zink/%s", runtime_roots[i],
                     game->app.architecture == PW_APP_ARCH_PE32 ? "i386-windows" : "x86_64-windows");
@@ -2476,7 +2532,7 @@ int main(int argc, char **argv)
             int openal_status = PW_ERR_NOT_FOUND;
             unsigned openal_copied = 0;
 
-            for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]) && openal_status == PW_ERR_NOT_FOUND; i++) {
+            for (size_t i = 0; i < runtime_root_count && openal_status == PW_ERR_NOT_FOUND; i++) {
                 char provider[512];
 
                 if (snprintf(provider, sizeof(provider), "%s/win/openal-soft", runtime_roots[i]) < (int)sizeof(provider))
@@ -2518,7 +2574,7 @@ int main(int argc, char **argv)
             for (size_t d = 0; game->app.architecture == PW_APP_ARCH_PE32 && d < sizeof(drivers) / sizeof(drivers[0]);
                  d++) {
                 int result = -1;
-                for (size_t i = 0; result < 0 && i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+                for (size_t i = 0; result < 0 && i < runtime_root_count; i++) {
                     char source[256];
                     snprintf(source, sizeof(source), "%s/win/wine/lib/wine/i386-windows/%s", runtime_roots[i],
                              drivers[d]);
@@ -2591,7 +2647,7 @@ int main(int argc, char **argv)
             /* WoW64 loads its CPU from the prefix's system32; when this copy
              * fails, patch 0611 falls back to the prefix's own CPU. */
             for (size_t i = 0; cpu_count && installed < 0 &&
-                               i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+                               i < runtime_root_count; i++) {
                 char source[256];
                 snprintf(source, sizeof(source), "%s" PW_WINE64_PE_RUNTIME "/wow64native.dll",
                          runtime_roots[i]);
@@ -2668,7 +2724,7 @@ int main(int argc, char **argv)
         else if (words) PS5LOG_LOG("PW_WINE64 arguments words=%d line=%s", words, arguments);
     }
 
-    for (size_t i = 0; i < sizeof(runtime_roots) / sizeof(runtime_roots[0]); i++) {
+    for (size_t i = 0; i < runtime_root_count; i++) {
         struct stat st;
         snprintf(ntdll_dir, sizeof(ntdll_dir), "%s" PW_WINE64_RUNTIME, runtime_roots[i]);
         snprintf(ntdll_path, sizeof(ntdll_path), "%s/ntdll.prx", ntdll_dir);
@@ -2973,7 +3029,8 @@ int main(int argc, char **argv)
         if (game->has_helper) {
             void (*set_hook)(void (*)(void)) = (void (*)(void (*)(void)))(uintptr_t)
                 pw_prx_lookup(start.descriptor, "__wine_ps5_set_server_connected_hook");
-            const int granted = !strncmp(ntdll_dir, sandbox_app0, strlen(sandbox_app0));
+            /* The child needs the grant to see any runtime but the title's /app0. */
+            const int granted = strncmp(ntdll_dir, "/app0/", 6) != 0;
 
             helper_state.wine_dlopen = (void *(*)(const char *, int))(uintptr_t)pw_prx_lookup(start.descriptor, "dlopen");
             snprintf(helper_state.server_module, sizeof(helper_state.server_module), "%s/wineserver.so", ntdll_dir);
