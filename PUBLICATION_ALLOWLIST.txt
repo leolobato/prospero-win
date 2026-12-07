@@ -904,5 +904,8 @@ wine/patches/1051-wintrust-trust-code-signing-roots-left-out-of-tls-bundles.patc
 wine/patches/1052-d3dx11-implement-d3dx11createshaderresourceviewfrommemory.patch
 wine/patches/1053-ntdll-ps5-dispatch-raw-syscalls-only-when-asked.patch
 wine/patches/1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch
+tests/test_wine_beyond_host_reserve.py
+tests/wine_beyond_host_reserve.c
+wine/patches/1058-ntdll-place-a-reservation-beyond-the-host-address-space-elsewhere.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c
