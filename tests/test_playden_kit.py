@@ -224,7 +224,7 @@ class Fixture:
                                "url": "https://example/foundation"},
                 "sdk": {"version": "0.42", "url": "https://example/sdk"},
                 "dxvk": {"version": "2.6.2", "url": "https://example/dxvk",
-                         "archive_sha256": "b8403a5353e942fca6568252e72bb57f87b49f4a136dd6eecb26e47e7bb33eac"},
+                         "archive_sha256": "f5d3bc4e6a01832832a4c4fed449dad157f23cde5c13c24e05dcfd1431919cc0"},
             },
             "capabilities": ["per_game_title", "offline_bottle", "wow64_i386", "dxvk"],
         }

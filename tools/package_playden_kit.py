@@ -99,11 +99,12 @@ REQUIRED_PROVENANCE: dict[str, dict[str, str]] = {
     },
     "foundation": {"revision": "9c0b994a048521af6fb84c73ded364504fe250e9"},
     "sdk": {"version": "0.42"},
-    # dxvk-2.6.2-fence-fix.1.tar.gz: 2.6.2 with the shared-fence fix, from the
-    # v2.6.2-fence-fix.1 release of leolobato/dxvk.
+    # dxvk-2.6.2-fence-fix.tar.gz: 2.6.2 with the shared-fence fix and the
+    # context lock for The Outer Worlds (Epic), from the v2.6.2-fence-fix.2
+    # release of leolobato/dxvk.
     "dxvk": {
         "version": DXVK_VERSION,
-        "archive_sha256": "b8403a5353e942fca6568252e72bb57f87b49f4a136dd6eecb26e47e7bb33eac",
+        "archive_sha256": "f5d3bc4e6a01832832a4c4fed449dad157f23cde5c13c24e05dcfd1431919cc0",
     },
     # wine-mono-11.3.0-x86.tar.xz from dl.winehq.org; only with MONO_CAPABILITY.
     "mono": {
