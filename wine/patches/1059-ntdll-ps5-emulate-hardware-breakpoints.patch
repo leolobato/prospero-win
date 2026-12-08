@@ -14,10 +14,13 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 - Guard watched host pages (16 KiB) with PROT_NONE / PROT_READ for data
   watchpoints and NX for execute breakpoints, tracking guest EFLAGS.RF
   separately from FreeBSD's #PF RF bit.
+- Lazily reserve low-32-bit SHM_ANON alias and XOL pools only on first
+  hardware-breakpoint use so processes with Dr7 == 0 reserve zero extra
+  virtual address space.
 - Back eligible private/image data watchpoint pages with a cached
-  SHM_ANON MAP_SHARED alias in low 32-bit address space so common
-  instructions and hot self-contained 32-bit loops execute without
-  mprotect race windows or modifying hashed .text pages.
+  SHM_ANON MAP_SHARED alias so common instructions and hot
+  self-contained 32-bit loops execute without mprotect race windows or
+  modifying hashed .text pages.
 - Execute out-of-line (XOL) or promote hot owned execute-breakpoint
   pages after 512 faults while keeping ordinary execute faults untouched.
 
@@ -88,7 +91,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      {
          TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
          if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
-@@ -2440,6 +2455,319 @@
+@@ -2440,6 +2455,346 @@
   * because of such a neighbour are stepped over in virtual_handle_fault, until
   * they run hot beside an inaccessible page (subpage_hot).
   */
@@ -181,9 +184,20 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +static char *watch_alias_pool_base;
 +static uint64_t watch_alias_pool_mask;
 +
++static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++                          unsigned int alloc_type, unsigned int vprot,
++                          ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask );
++
 +static char *watch_alias_alloc_slot( void )
 +{
 +    unsigned int i;
++    if (!watch_alias_pool_base)
++    {
++        struct file_view *view = NULL;
++        if (!map_view( &view, NULL, 64 * host_page_size, MEM_TOP_DOWN,
++                       VPROT_COMMITTED, 0, 0x7f000000, 0 ))
++            watch_alias_pool_base = view->base;
++    }
 +    if (!watch_alias_pool_base) return NULL;
 +    for (i = 0; i < 64; i++)
 +    {
@@ -272,10 +286,30 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    }
 +}
 +
++static char *xol_pool_base;
++static unsigned int xol_pool_next;
++static unsigned int xol_loop_next;
++
++static void ensure_xol_pool_locked( void )
++{
++    struct file_view *view = NULL;
++    if (xol_pool_base) return;
++    if (!map_view( &view, NULL, host_page_size, MEM_TOP_DOWN,
++                   VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_COMMITTED,
++                   0, 0x7f000000, 0 ))
++    {
++        set_page_vprot( view->base, host_page_size, VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_COMMITTED );
++        mprotect( view->base, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC );
++        xol_pool_base = view->base;
++    }
++}
++
 +static BOOL watch_page_inc( char *page, int rw )
 +{
 +    struct watch_page *wp = find_watch_page( page );
 +    BOOL was_active;
++
++    ensure_xol_pool_locked();
 +
 +    if (!wp)
 +    {
@@ -361,10 +395,6 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    return ret;
 +}
 +
-+static char *xol_pool_base;
-+static unsigned int xol_pool_next;
-+static unsigned int xol_loop_next;
-+
 +void *virtual_alloc_xol_slot( void )
 +{
 +    unsigned int idx;
@@ -408,7 +438,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  static int get_host_page_unix_prot( const void *addr, const char *start, const char *end, BYTE set, BYTE clear )
  {
      const char *page = ROUND_ADDR( addr, host_page_mask );
-@@ -2449,19 +2777,24 @@
+@@ -2449,19 +2804,24 @@
      size_t i;
  
      prot = get_unix_prot( (get_host_page_vprot( addr ) & ~clear) | set );
@@ -445,33 +475,15 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      return prot ? prot : PROT_NONE;
  }
  
-@@ -4422,6 +4755,25 @@
+@@ -4422,6 +4782,7 @@
      size = (char *)address_space_start - (char *)0x10000;
      if (size && mmap_is_in_reserved_area( (void*)0x10000, size ) == 1)
          anon_mmap_fixed( (void *)0x10000, size, PROT_READ | PROT_WRITE, 0 );
-+#ifdef __PROSPERO__
-+    {
-+        struct file_view *view = NULL;
-+        if (!map_view( &view, NULL, host_page_size, MEM_TOP_DOWN,
-+                       VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_COMMITTED,
-+                       0, 0x7f000000, 0 ))
-+        {
-+            set_page_vprot( view->base, host_page_size, VPROT_READ | VPROT_WRITE | VPROT_EXEC | VPROT_COMMITTED );
-+            mprotect( view->base, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC );
-+            xol_pool_base = view->base;
-+        }
-+        view = NULL;
-+        if (!map_view( &view, NULL, 64 * host_page_size, MEM_TOP_DOWN,
-+                       VPROT_COMMITTED, 0, 0x7f000000, 0 ))
-+        {
-+            watch_alias_pool_base = view->base;
-+        }
-+    }
-+#endif
++
  }
  
  
-@@ -5502,8 +5854,12 @@
+@@ -5502,8 +5863,12 @@
          }
          /* ignore fault if the host page is writable now: not only by the union of its
           * pages, which a read-only or inaccessible neighbour can keep from it */
@@ -486,7 +498,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          {
              if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
                  ret = STATUS_SUCCESS;
-@@ -5514,6 +5870,30 @@
+@@ -5514,6 +5879,30 @@
       * it is opened again for the same instruction. One instruction can also need two host
       * pages opened, as a movs that reads one and writes the other: the second is opened
       * beside the first, and the step closes both. */
