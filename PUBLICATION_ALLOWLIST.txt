@@ -907,5 +907,7 @@ wine/patches/1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch
 tests/test_wine_beyond_host_reserve.py
 tests/wine_beyond_host_reserve.c
 wine/patches/1058-ntdll-place-a-reservation-beyond-the-host-address-space-elsewhere.patch
+tests/test_wine_hw_breakpoints.py
+wine/patches/1059-ntdll-ps5-emulate-hardware-breakpoints.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c
