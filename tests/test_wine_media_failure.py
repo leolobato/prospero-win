@@ -252,4 +252,47 @@ static int InitOnceExecuteOnce(INIT_ONCE *once,int (*fn)(INIT_ONCE *,void *,void
     env=dict(os.environ);env.pop('PW_MEDIA_DISABLE',None)
     if value is not None:env['PW_MEDIA_DISABLE']=value
     self.assertEqual(subprocess.run([str(p/'test'),str(expected)],env=env).returncode,0,value)
+ def test_video_decoders_without_d3d11(self):
+  patch=(ROOT/'wine/patches/0486-winegstreamer-ps5-video-decoders-without-d3d11.patch').read_text()
+  added='\n'.join(line[1:] for line in patch.splitlines() if line.startswith('+') and not line.startswith('+++'))
+  # The decoder reports neither awareness attribute and refuses a device
+  # manager, so players fall back to system-memory output.
+  for attribute in ('MF_SA_D3D_AWARE','MF_SA_D3D11_AWARE'):
+   self.assertIn('&'+attribute+', !media_d3d11_disabled()',added)
+  self.assertIn('if (param && media_d3d11_disabled())\n            return E_NOTIMPL;',added)
+  start=patch.index('+static BOOL CALLBACK media_d3d11_disabled_once')
+  end=patch.index(' BOOL init_gstreamer(void)',start)
+  helper='\n'.join(line[1:] for line in patch[start:end].splitlines() if line.startswith('+'))
+  stubs=r"""
+#include <stdlib.h>
+#include <wchar.h>
+#include <string.h>
+#define CALLBACK
+#define BOOL int
+#define TRUE 1
+#define FALSE 0
+#define ERR(...) ((void)0)
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#define INIT_ONCE_STATIC_INIT 0
+typedef int INIT_ONCE;
+typedef wchar_t WCHAR;
+static unsigned GetEnvironmentVariableW(const wchar_t *name,wchar_t *value,unsigned size) {
+ const char *env=getenv("PW_MEDIA_NO_D3D11"); unsigned length;
+ if(wcscmp(name,L"PW_MEDIA_NO_D3D11"))abort();
+ if(!env)return 0; length=strlen(env);
+ if(length>=size)return length+1;
+ for(unsigned i=0;i<=length;++i)value[i]=(unsigned char)env[i];return length;
+}
+static int InitOnceExecuteOnce(INIT_ONCE *once,int (*fn)(INIT_ONCE *,void *,void **),void *arg,void **ctx) {
+ if(!*once){if(!fn(once,arg,ctx))return 0;*once=1;}return 1;
+}
+"""
+  main='\nint main(int argc,char **argv){int first=media_d3d11_disabled();setenv("PW_MEDIA_NO_D3D11",first?"0":"1",1);return argc!=2 || first!=atoi(argv[1]) || media_d3d11_disabled()!=first;}\n'
+  with tempfile.TemporaryDirectory() as d:
+   p=Path(d);(p/'test.c').write_text(stubs+helper+main)
+   subprocess.run(['cc','-std=c11','-D_POSIX_C_SOURCE=200809L',str(p/'test.c'),'-o',str(p/'test')],check=True)
+   for value,expected in ((None,0),('',0),('1',1),('0',0),('01',0),('true',0),('11',0)):
+    env=dict(os.environ);env.pop('PW_MEDIA_NO_D3D11',None)
+    if value is not None:env['PW_MEDIA_NO_D3D11']=value
+    self.assertEqual(subprocess.run([str(p/'test'),str(expected)],env=env).returncode,0,value)
 if __name__=='__main__':unittest.main()

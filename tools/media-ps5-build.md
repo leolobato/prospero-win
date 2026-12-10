@@ -91,6 +91,7 @@ Set `env = PW_MEDIA_DISABLE=1` in a game's profile `[debug]` section to disable
 MF byte-stream handlers and the Windows Media synchronous reader at creation.
 This fork also accepts `PW_MEDIA_DISABLE = 1` in a profile's `[environment]`
 section; see `docs/WINE_PS5_BUILD.md`.
+
 The exact value is read once per process. MP4/ASF factories delegate to the
 generic handler when Wine's optional DMO demuxer cannot handle the stream, as
 on the PS5 build. Host acceptance must use that same fallback path. Creation returns
@@ -105,6 +106,19 @@ warning arose from converting non-fixed template caps as a negotiated format;
 the converter now rejects these before calling GStreamer's fixed-caps helpers.
 The optional DMO errors precede Wine's fallback to its registered GStreamer
 backend; they do not indicate a missing static element when decoding succeeds.
+
+Set `env = PW_MEDIA_NO_D3D11=1` in a game's `[debug]` section (patch 0486) to
+make the video decoders (H.264, WMV and the others in `video_decoder.c`)
+decode to system memory only. They then report neither `MF_SA_D3D_AWARE` nor
+`MF_SA_D3D11_AWARE` and refuse `MFT_MESSAGE_SET_D3D_MANAGER` with `E_NOTIMPL`,
+as a decoder without Direct3D support does on Windows. The console's Vulkan
+driver has no `VK_KHR_external_memory_win32`, so DXVK cannot create shared
+D3D11 textures: a player that asks a D3D-aware decoder for shared output
+(`MF_SA_D3D11_SHARED`) reads textures that were never filled and shows green
+frames (Drunken Goddess Reflux, Unreal Engine WmfMedia). With the switch the
+player takes frames from system memory and uploads them itself. The exact
+value `1` is read once per process; the switch stays per game because a player
+that only supports Direct3D output can then fail to play its video.
 
 Run `make test-media-runtime` for portable build, path and disable-helper checks.
 `make test-media-probe` additionally decodes original generated media using host

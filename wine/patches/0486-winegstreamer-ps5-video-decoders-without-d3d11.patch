@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Thu, 10 Dec 2026 09:00:00 +0200
+Subject: [PATCH] winegstreamer: ps5: Optional system-memory output for video
+ decoders.
+
+With PW_MEDIA_NO_D3D11=1 the video decoders (H.264, WMV, ...) report neither
+MF_SA_D3D_AWARE nor MF_SA_D3D11_AWARE and refuse MFT_MESSAGE_SET_D3D_MANAGER
+with E_NOTIMPL, as a decoder without Direct3D support does on Windows.
+
+The console's Vulkan driver has no VK_KHR_external_memory_win32, so DXVK
+cannot create shared D3D11 textures. A player that gives a D3D-aware decoder a
+DXGI device manager and asks for shared output (MF_SA_D3D11_SHARED, keyed
+mutex) reads textures that were never filled: NV12 zeros show as green frames
+(Drunken Goddess Reflux, Unreal Engine WmfMedia). Without D3D awareness the
+player takes decoded frames from system memory and uploads them itself.
+
+---
+
+diff --git a/dlls/winegstreamer/gst_private.h b/dlls/winegstreamer/gst_private.h
+--- a/dlls/winegstreamer/gst_private.h
++++ b/dlls/winegstreamer/gst_private.h
+@@ -38,6 +38,7 @@
+ #include "unixlib.h"
+ 
+ BOOL media_disabled(void);
++BOOL media_d3d11_disabled(void);
+ 
+ bool array_reserve(void **elements, size_t *capacity, size_t count, size_t size);
+ 
+diff --git a/dlls/winegstreamer/main.c b/dlls/winegstreamer/main.c
+--- a/dlls/winegstreamer/main.c
++++ b/dlls/winegstreamer/main.c
+@@ -1077,6 +1077,30 @@ BOOL media_disabled(void)
+     return disabled;
+ }
+ 
++static BOOL CALLBACK media_d3d11_disabled_once(INIT_ONCE *once, void *param, void **ctx)
++{
++    WCHAR value[2];
++    BOOL *disabled = param;
++
++    *disabled = GetEnvironmentVariableW(L"PW_MEDIA_NO_D3D11", value, ARRAY_SIZE(value)) == 1 && value[0] == L'1';
++    if (*disabled)
++        ERR("PS5: video decoders are not Direct3D-aware (PW_MEDIA_NO_D3D11=1).\n");
++    return TRUE;
++}
++
++/* The console's Vulkan driver has no VK_KHR_external_memory_win32, so DXVK
++ * cannot create shared D3D11 textures. Players that ask a D3D-aware decoder
++ * for shared output, such as Unreal's WmfMedia, then read empty textures.
++ * Without D3D awareness they take decoded frames from system memory. */
++BOOL media_d3d11_disabled(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    static BOOL disabled;
++
++    InitOnceExecuteOnce(&once, media_d3d11_disabled_once, &disabled, NULL);
++    return disabled;
++}
++
+ BOOL init_gstreamer(void)
+ {
+     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -841,6 +841,9 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
+     switch (message)
+     {
+     case MFT_MESSAGE_SET_D3D_MANAGER:
++        /* As a decoder that is not D3D-aware does on Windows. */
++        if (param && media_d3d11_disabled())
++            return E_NOTIMPL;
+         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
+             return hr;
+ 
+@@ -1655,8 +1658,8 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, U
+     if (FAILED(hr = MFCreateAttributes(&decoder->attributes, 16)))
+         goto failed;
+     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_LOW_LATENCY, FALSE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, !media_d3d11_disabled()))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, !media_d3d11_disabled()))
+             || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes,
+                     &MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, FALSE)))
+         goto failed;
