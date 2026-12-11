@@ -118,7 +118,10 @@ D3D11 textures: a player that asks a D3D-aware decoder for shared output
 frames (Drunken Goddess Reflux, Unreal Engine WmfMedia). With the switch the
 player takes frames from system memory and uploads them itself. The exact
 value `1` is read once per process; the switch stays per game because a player
-that only supports Direct3D output can then fail to play its video.
+that only supports Direct3D output can then fail to play its video. It applies
+to Direct3D 11 only: once the process has created a Direct3D 12 device
+(vkd3d-proton loads `d3d12core.dll`), the decoders stay D3D-aware and one ERR
+line says the setting was ignored.
 
 Run `make test-media-runtime` for portable build, path and disable-helper checks.
 `make test-media-probe` additionally decodes original generated media using host

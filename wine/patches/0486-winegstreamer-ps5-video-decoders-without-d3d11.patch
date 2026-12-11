@@ -15,6 +15,10 @@ mutex) reads textures that were never filled: NV12 zeros show as green frames
 (Drunken Goddess Reflux, Unreal Engine WmfMedia). Without D3D awareness the
 player takes decoded frames from system memory and uploads them itself.
 
+Direct3D 12 renderers need D3D-aware output, so the setting is ignored once the
+process has created a Direct3D 12 device (vkd3d-proton loads d3d12core.dll for
+that); one ERR line says which way it went.
+
 ---
 
 diff --git a/dlls/winegstreamer/gst_private.h b/dlls/winegstreamer/gst_private.h
@@ -31,32 +35,46 @@ diff --git a/dlls/winegstreamer/gst_private.h b/dlls/winegstreamer/gst_private.h
 diff --git a/dlls/winegstreamer/main.c b/dlls/winegstreamer/main.c
 --- a/dlls/winegstreamer/main.c
 +++ b/dlls/winegstreamer/main.c
-@@ -1077,6 +1077,30 @@ BOOL media_disabled(void)
+@@ -1077,6 +1077,44 @@ BOOL media_disabled(void)
      return disabled;
  }
  
 +static BOOL CALLBACK media_d3d11_disabled_once(INIT_ONCE *once, void *param, void **ctx)
 +{
 +    WCHAR value[2];
-+    BOOL *disabled = param;
++    BOOL *requested = param;
 +
-+    *disabled = GetEnvironmentVariableW(L"PW_MEDIA_NO_D3D11", value, ARRAY_SIZE(value)) == 1 && value[0] == L'1';
-+    if (*disabled)
-+        ERR("PS5: video decoders are not Direct3D-aware (PW_MEDIA_NO_D3D11=1).\n");
++    *requested = GetEnvironmentVariableW(L"PW_MEDIA_NO_D3D11", value, ARRAY_SIZE(value)) == 1 && value[0] == L'1';
 +    return TRUE;
 +}
 +
 +/* The console's Vulkan driver has no VK_KHR_external_memory_win32, so DXVK
 + * cannot create shared D3D11 textures. Players that ask a D3D-aware decoder
-+ * for shared output, such as Unreal's WmfMedia, then read empty textures.
-+ * Without D3D awareness they take decoded frames from system memory. */
++ * for shared output, such as Unreal's WmfMedia on D3D11, then read empty
++ * textures. Without D3D awareness they take decoded frames from system memory.
++ *
++ * Direct3D 12 renderers don't share D3D11 textures and need D3D-aware output,
++ * so the setting is ignored once the process has created a Direct3D 12 device
++ * (vkd3d-proton loads d3d12core.dll for that; many D3D11 games load d3d12.dll
++ * alone). */
 +BOOL media_d3d11_disabled(void)
 +{
 +    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-+    static BOOL disabled;
++    static LONG logged_disabled, logged_ignored;
++    static BOOL requested;
 +
-+    InitOnceExecuteOnce(&once, media_d3d11_disabled_once, &disabled, NULL);
-+    return disabled;
++    InitOnceExecuteOnce(&once, media_d3d11_disabled_once, &requested, NULL);
++    if (!requested)
++        return FALSE;
++    if (GetModuleHandleW(L"d3d12core.dll"))
++    {
++        if (!InterlockedExchange(&logged_ignored, 1))
++            ERR("PS5: PW_MEDIA_NO_D3D11=1 ignored, the process uses Direct3D 12.\n");
++        return FALSE;
++    }
++    if (!InterlockedExchange(&logged_disabled, 1))
++        ERR("PS5: video decoders are not Direct3D-aware (PW_MEDIA_NO_D3D11=1).\n");
++    return TRUE;
 +}
 +
  BOOL init_gstreamer(void)

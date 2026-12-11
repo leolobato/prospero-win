@@ -234,6 +234,12 @@ int main(void) {
 #define INIT_ONCE_STATIC_INIT 0
 typedef int INIT_ONCE;
 typedef wchar_t WCHAR;
+typedef long LONG;
+static long InterlockedExchange(LONG *target,LONG value){LONG old=*target;*target=value;return old;}
+static void *GetModuleHandleW(const wchar_t *name) {
+ if(wcscmp(name,L"d3d12core.dll"))abort();
+ return getenv("TEST_D3D12CORE_LOADED")?(void *)1:NULL;
+}
 static unsigned GetEnvironmentVariableW(const wchar_t *name,wchar_t *value,unsigned size) {
  const char *env=getenv("PW_MEDIA_DISABLE"); unsigned length;
  (void)name; if(!env)return 0; length=strlen(env);
@@ -276,6 +282,12 @@ static int InitOnceExecuteOnce(INIT_ONCE *once,int (*fn)(INIT_ONCE *,void *,void
 #define INIT_ONCE_STATIC_INIT 0
 typedef int INIT_ONCE;
 typedef wchar_t WCHAR;
+typedef long LONG;
+static long InterlockedExchange(LONG *target,LONG value){LONG old=*target;*target=value;return old;}
+static void *GetModuleHandleW(const wchar_t *name) {
+ if(wcscmp(name,L"d3d12core.dll"))abort();
+ return getenv("TEST_D3D12CORE_LOADED")?(void *)1:NULL;
+}
 static unsigned GetEnvironmentVariableW(const wchar_t *name,wchar_t *value,unsigned size) {
  const char *env=getenv("PW_MEDIA_NO_D3D11"); unsigned length;
  if(wcscmp(name,L"PW_MEDIA_NO_D3D11"))abort();
@@ -291,8 +303,10 @@ static int InitOnceExecuteOnce(INIT_ONCE *once,int (*fn)(INIT_ONCE *,void *,void
   with tempfile.TemporaryDirectory() as d:
    p=Path(d);(p/'test.c').write_text(stubs+helper+main)
    subprocess.run(['cc','-std=c11','-D_POSIX_C_SOURCE=200809L',str(p/'test.c'),'-o',str(p/'test')],check=True)
-   for value,expected in ((None,0),('',0),('1',1),('0',0),('01',0),('true',0),('11',0)):
-    env=dict(os.environ);env.pop('PW_MEDIA_NO_D3D11',None)
+   # A process with a Direct3D 12 device keeps D3D-aware decoders.
+   for value,d3d12,expected in ((None,False,0),('',False,0),('1',False,1),('0',False,0),('01',False,0),('true',False,0),('11',False,0),('1',True,0),(None,True,0)):
+    env=dict(os.environ);env.pop('PW_MEDIA_NO_D3D11',None);env.pop('TEST_D3D12CORE_LOADED',None)
     if value is not None:env['PW_MEDIA_NO_D3D11']=value
-    self.assertEqual(subprocess.run([str(p/'test'),str(expected)],env=env).returncode,0,value)
+    if d3d12:env['TEST_D3D12CORE_LOADED']='1'
+    self.assertEqual(subprocess.run([str(p/'test'),str(expected)],env=env).returncode,0,(value,d3d12))
 if __name__=='__main__':unittest.main()
