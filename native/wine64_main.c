@@ -309,7 +309,7 @@ static volatile int per_game_running;
  * and runs that program in the same prefix with the game's settings. Each
  * start deletes a request it did not come from; PW_WINE64_CHAIN_MAX ends a
  * loop of programs starting each other. */
-enum { PW_WINE64_CHAIN_MAX = 4 };
+enum { PW_WINE64_CHAIN_MAX = PW_GAME_CHAIN_HOPS_MAX };
 static char exec_chain_request[PW_WINE_LIBRARY_PATH + PW_APP_ID_CAPACITY + sizeof("/.pw-exec-chain")];
 static int exec_chain_enabled;              /* this start hands Wine the chain: [launcher] */
 static unsigned exec_chain_depth;           /* N of the chain=N this start came from, 0 for none */
@@ -2360,10 +2360,13 @@ int main(int argc, char **argv)
         }
         /* Only a game that starts through a launcher gets the chain: another
          * program's start fails as before, so one that starts helpers runs on.
-         * With chain = off [launcher] is only the touchpad switch. */
+         * With chain = off [launcher] is only the touchpad switch; past
+         * chain_hops a start is refused as for any game. */
         const int through_launcher = game->has_launcher && !game->launcher_chain_off;
-        exec_chain_enabled = through_launcher && exec_chain_depth < PW_WINE64_CHAIN_MAX;
+        exec_chain_enabled = pw_game_launcher_chains(game, exec_chain_depth);
+        const int hops_used = through_launcher && game->launcher_chain_hops && !exec_chain_enabled;
         if (exec_chain_enabled) setenv("WINE_PS5_EXEC_CHAIN", exec_chain_request, 1);
+        else if (hops_used) PS5LOG_LOG("PW_WINE64 chain hops used (%u): later starts are refused", game->launcher_chain_hops);
         /* Without it, the first program a game couldn't start is noted, so a
          * launcher can be told from a game that failed by itself. */
         {
@@ -2371,7 +2374,7 @@ int main(int argc, char **argv)
 
             snprintf(refused, sizeof(refused), "%s/.pw-exec-refused", prefix);
             unlink(refused);
-            if (!through_launcher) setenv("WINE_PS5_EXEC_REFUSED", refused, 1);
+            if (!through_launcher || hops_used) setenv("WINE_PS5_EXEC_REFUSED", refused, 1);
         }
     }
     if (per_game_mode) {

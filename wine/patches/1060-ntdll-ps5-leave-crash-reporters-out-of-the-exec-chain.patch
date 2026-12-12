@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 12 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ntdll: Leave crash reporters out of the exec chain on PS5.
+
+A game started through a launcher keeps the exec chain, so the first
+program it starts is taken for the next restart. Unity games start
+UnityCrashHandler64.exe --attach <pid> as they load: the start is
+recorded, the game gets handles to itself back and waits for the handler
+to attach, and never gets past its first screen. Crash reporters need the
+game still running beside them, so as the next program they have nothing
+to watch. Unity's UnityCrashHandler, Unreal's CrashReportClient and
+Crashpad's handler are refused by name, as Windows programs are, and are
+not noted as a program the game could not start either; the game then
+carries on as it does without the chain.
+---
+ dlls/ntdll/unix/process.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index d4c65b9..24e503b 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -807,6 +807,30 @@ static void ps5_chain_note_refused( const char *path, const UNICODE_STRING *imag
+     if (close( fd ) || failed) unlink( path );
+ }
+ 
++/* Crash reporters a game starts beside itself to watch it: Unity's
++ * UnityCrashHandler, Unreal's CrashReportClient and Crashpad's handler. They
++ * need the game still running, so as the next program they have nothing to
++ * watch, and a game that waits for one to attach (Unity does) waits forever.
++ * They are refused, as programs that cannot start. */
++static BOOL ps5_chain_crash_reporter( const WCHAR *image, DWORD len )
++{
++    static const char * const names[] =
++    {
++        "unitycrashhandler64.exe", "unitycrashhandler32.exe", "crashreportclient.exe", "crashpad_handler.exe",
++    };
++    DWORD start = len, n, i, j;
++
++    while (start && image[start - 1] != '\\' && image[start - 1] != '/') start--;
++    n = len - start;
++    for (i = 0; i < ARRAY_SIZE(names); i++)
++    {
++        if (strlen( names[i] ) != n) continue;
++        for (j = 0; j < n; j++) if (towlower( image[start + j] ) != (WCHAR)names[i][j]) break;
++        if (j == n) return TRUE;
++    }
++    return FALSE;
++}
++
+ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
+                                 const RTL_USER_PROCESS_PARAMETERS *params, PS_ATTRIBUTE_LIST *ps_attr )
+ {
+@@ -837,6 +861,11 @@ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handl
+             return STATUS_NOT_SUPPORTED;
+         }
+     }
++    if (ps5_chain_crash_reporter( image, image_len ))
++    {
++        MESSAGE( "wine: PS5 exec chain refused %s (crash reporter)\n", debugstr_us( &params->ImagePathName ) );
++        return STATUS_NOT_SUPPORTED;
++    }
+     if (!request)
+     {
+         ps5_chain_note_refused( refused, &params->ImagePathName );
+-- 
+2.39.5
+

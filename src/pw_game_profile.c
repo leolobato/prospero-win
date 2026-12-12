@@ -750,7 +750,7 @@ static int section_of(const uint8_t *begin, const uint8_t *end)
            is(begin, (size_t)(end - begin), "environment") ? SECTION_ENVIRONMENT : -1;
 }
 
-/* [launcher]: label and game_label, chain = off, after = N, or a line as in [input]. */
+/* [launcher]: label and game_label, chain = off, chain_hops, after = N, or a line as in [input]. */
 static int launcher_field(PwGameProfile *profile, const uint8_t *key, size_t key_length,
                           const uint8_t *v, size_t n)
 {
@@ -758,7 +758,7 @@ static int launcher_field(PwGameProfile *profile, const uint8_t *key, size_t key
                   is(key, key_length, "game_label") ? profile->game_label : NULL;
 
     if (is(key, key_length, "chain")) {
-        if (profile->launcher_chain_off || !is(v, n, "off")) return PW_ERR_MALFORMED;
+        if (profile->launcher_chain_off || profile->launcher_chain_hops || !is(v, n, "off")) return PW_ERR_MALFORMED;
         profile->launcher_chain_off = 1;
         return PW_OK;
     }
@@ -766,6 +766,14 @@ static int launcher_field(PwGameProfile *profile, const uint8_t *key, size_t key
         if (profile->launcher_after || n != 1 || v[0] < '1' || v[0] > '0' + PW_GAME_LAUNCHER_AFTER_MAX)
             return PW_ERR_MALFORMED;
         profile->launcher_after = (unsigned)(v[0] - '0');
+        return PW_OK;
+    }
+    if (is(key, key_length, "chain_hops")) {
+        /* One digit, 1 to the chain's own limit; once, and not with chain = off. */
+        if (profile->launcher_chain_off || profile->launcher_chain_hops || n != 1 || v[0] < '1' ||
+            v[0] > '0' + PW_GAME_CHAIN_HOPS_MAX)
+            return PW_ERR_MALFORMED;
+        profile->launcher_chain_hops = (unsigned)(v[0] - '0');
         return PW_OK;
     }
     if (!label) return input_field(&profile->launcher_input, key, key_length, v, n, 0, 1);
@@ -1122,6 +1130,13 @@ size_t pw_game_runtime_env(const PwGameRuntime *runtime, PwGameEnv *env)
 int pw_game_launcher_input_at(const PwGameProfile *profile, unsigned depth)
 {
     return profile && profile->has_launcher && !profile->launcher_chain_off && depth == profile->launcher_after;
+}
+
+int pw_game_launcher_chains(const PwGameProfile *profile, unsigned depth)
+{
+    const unsigned hops = profile->launcher_chain_hops ? profile->launcher_chain_hops : PW_GAME_CHAIN_HOPS_MAX;
+
+    return profile->has_launcher && !profile->launcher_chain_off && depth < hops;
 }
 
 int pw_game_profile_version(const PwGameProfile *profile)

@@ -80,6 +80,12 @@
  *   chain = off            ; no exec chain: the game starts on [input], and
  *                          ; these lines are only what holding the touchpad
  *                          ; swaps to (for menus a controller can't use)
+ *   chain_hops = 1         ; how many programs in a row the chain may record
+ *                          ; (1-4, default 4): with 1 only the first program's
+ *                          ; start runs next; a program it starts is refused,
+ *                          ; as for a game without [launcher] (a crash
+ *                          ; reporter the game starts doesn't restart the
+ *                          ; title when the game ends). Not with chain = off
  *   after = 1              ; the launcher is not the first program but the one
  *                          ; the chain runs after N programs (1-3; capability
  *                          ; launcher-after): those before it, a starter that
@@ -357,6 +363,7 @@ typedef struct PwGameProfile {
     PwGameInput input;          /* this profile's own [input] lines */
     int has_launcher;           /* [launcher]: starts through a launcher */
     int launcher_chain_off;     /* [launcher] chain = off: only the touchpad switch, the game starts on [input] */
+    unsigned launcher_chain_hops; /* [launcher] chain_hops: 0 when absent (PW_GAME_CHAIN_HOPS_MAX) */
     unsigned launcher_after;    /* [launcher] after = N: the launcher is the program the chain runs after N, 0 the first */
     PwGameInput launcher_input; /* [launcher]: the launcher's input */
     char launcher_label[PW_GAME_LABEL_CAPACITY], game_label[PW_GAME_LABEL_CAPACITY];
@@ -394,6 +401,14 @@ size_t pw_game_runtime_env(const PwGameRuntime *runtime, PwGameEnv *env);
 int pw_game_launcher_input_at(const PwGameProfile *profile, unsigned depth);
 /* The profile's version, 1 when it has no [runtime] version line. */
 int pw_game_profile_version(const PwGameProfile *profile);
+
+/* The longest exec chain: a start that came from chain=N with N at the limit
+ * hands Wine no chain, which ends a loop of programs starting each other. */
+enum { PW_GAME_CHAIN_HOPS_MAX = 4 };
+/* Whether a start at chain depth `depth` (0 for the title's own start, N for
+ * one that came from chain=N) records a program it starts for the next
+ * restart: only through [launcher] without chain = off, below chain_hops. */
+int pw_game_launcher_chains(const PwGameProfile *profile, unsigned depth);
 /* The variables that keep a version 1 profile's defaults on a newer driver,
  * into env, which has room for PW_GAME_VERSION_ENV_MAX; how many. Version 1
  * keeps pixel shaders in wave64 (RADV_PS5_PS_WAVE64=1) unless the profile

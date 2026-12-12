@@ -444,6 +444,34 @@ static void test_version(void)
     /* chain = off, or no [launcher]: no program starts on the launcher's lines. */
     assert(parse(APP "[launcher]\nchain = off\n", &p) == PW_OK && !pw_game_launcher_input_at(&p, 0));
     assert(parse(APP, &p) == PW_OK && !pw_game_launcher_input_at(&p, 0));
+
+    /* chain_hops: how many programs in a row the chain records (1-4), once,
+     * not with chain = off. Without it the chain goes to its own limit. */
+    assert(parse(APP "[launcher]\n", &p) == PW_OK && !p.launcher_chain_hops);
+    for (unsigned depth = 0; depth < PW_GAME_CHAIN_HOPS_MAX; depth++) assert(pw_game_launcher_chains(&p, depth));
+    assert(!pw_game_launcher_chains(&p, PW_GAME_CHAIN_HOPS_MAX));
+    assert(parse(APP "[launcher]\nchain_hops = 1\nlabel = Launcher\n", &p) == PW_OK && p.launcher_chain_hops == 1);
+    assert(pw_game_launcher_chains(&p, 0));   /* the launcher's start of the game runs next */
+    assert(!pw_game_launcher_chains(&p, 1));  /* what the game starts is refused */
+    assert(parse(APP "[launcher]\nchain_hops = 2\n", &p) == PW_OK && p.launcher_chain_hops == 2);
+    assert(pw_game_launcher_chains(&p, 1) && !pw_game_launcher_chains(&p, 2));
+    assert(parse(APP "[launcher]\nchain_hops = 4\n", &p) == PW_OK && p.launcher_chain_hops == 4);
+    assert(parse(APP "[launcher]\nchain_hops = 0\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain_hops = 5\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain_hops = 12\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain_hops = one\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain_hops = 1\nchain_hops = 2\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain = off\nchain_hops = 1\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[launcher]\nchain_hops = 1\nchain = off\n", &p) == PW_ERR_MALFORMED);
+    assert(parse(APP "[input]\nchain_hops = 1\n", &p) != PW_OK);
+    assert(parse(APP "[launcher]\nchain = off\n", &p) == PW_OK && !pw_game_launcher_chains(&p, 0));
+    assert(parse(APP "", &p) == PW_OK && !pw_game_launcher_chains(&p, 0));  /* no [launcher]: no chain */
+    /* With after = 1 (a starter in front of the launcher) the hops count from the starter: chain_hops = 2 lets the
+     * starter start the launcher and the launcher the game, and refuses what the game starts. */
+    assert(parse(APP "[launcher]\nchain_hops = 2\nafter = 1\n", &p) == PW_OK && p.launcher_chain_hops == 2 &&
+           p.launcher_after == 1);
+    assert(pw_game_launcher_chains(&p, 0) && pw_game_launcher_chains(&p, 1) && !pw_game_launcher_chains(&p, 2));
+    assert(!pw_game_launcher_input_at(&p, 0) && pw_game_launcher_input_at(&p, 1));
     /* [helper]: a second program beside the game; off without the section. */
     assert(parse(APP, &p) == PW_OK && !p.has_helper && !p.helper_program[0]);
     assert(parse(APP "[helper]\nprogram = C:\\Tools\\service.exe\nready = tools/service.ready\nwait = 45\n", &p) == PW_OK);
