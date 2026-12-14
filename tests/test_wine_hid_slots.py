@@ -85,6 +85,14 @@ def main():
     assert "activate = !pdo->activated;" in device and "IOCTL_HID_ACTIVATE_DEVICE" in device
     # Devices list by instance ID, and games take the first for player 1: no parent hash may decide that.
     assert "+            caps->UniqueID = 1;" in table
+    # A virtual DS4 is also hidraw. It keeps uid zero and must still go
+    # through Wine's per-device Hidraw=0 check with USB access disabled.
+    usb = (ROOT / "wine/patches/1061-winebus-ps5-forward-a-selected-usb-joystick.patch").read_text()
+    assert "+#define PS5_USB_JOYSTICK_UID 1" in usb
+    assert usb.count("+        .uid = PS5_USB_JOYSTICK_UID,") == 1
+    assert "+            if (!desc.is_hidraw != !is_hidraw_enabled(" in usb
+    assert "bus.init_code == ps5_init && desc.uid == PS5_USB_JOYSTICK_UID" in usb
+    assert "+    if (ps5_usb) return TRUE;" in usb
     print("Wine HID slots passed: made while connected, removed when gone, not replaced until stopped")
 
 

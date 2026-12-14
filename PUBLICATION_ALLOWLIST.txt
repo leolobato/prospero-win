@@ -912,3 +912,7 @@ tests/test_wine_hw_breakpoints.py
 wine/patches/1059-ntdll-ps5-emulate-hardware-breakpoints.patch
 tests/test_wine_console_title.py
 tests/wine_console_title.c
+tests/test_pw_usb_hid.c
+wine/ps5/input/pw_usb_hid.c
+wine/ps5/input/pw_usb_hid.h
+wine/patches/1061-winebus-ps5-forward-a-selected-usb-joystick.patch

@@ -442,6 +442,8 @@ cp "$root/wine/ps5/menu/pw_title_notify.h" "$tree/dlls/ntdll/pw_title_notify.h" 
     fail "cannot stage title-notify ABI"
 cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
     fail "cannot stage shared-input ABI"
+cp "$root/wine/ps5/input/pw_usb_hid.h" "$tree/dlls/winebus.sys/pw_usb_hid.h" ||
+    fail "cannot stage USB HID interface"
 
 cflags=${CFLAGS:--g -O2}
 # __FILE__ is also used in runtime diagnostics, so stripping debug sections
@@ -767,7 +769,9 @@ if [ "$prx_status" = 0 ]; then
     link_prx xinput1_3 - "$prx/obj/xinput_unixlib.o $prx/obj/xinput_desc.o" "$prx/ntdll.shared.elf"
     # winebus's Unix side (patches 0951-0953): its PS5 bus reads the title's
     # controller through ntdll's dlsym, for the HID drivers the game hosts.
-    link_prx winebus dlls/winebus.sys/winebus.so "$prx/obj/winebus_desc.o" "$prx/ntdll.shared.elf"
+    "$sdk/bin/prospero-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC \
+        -c "$root/wine/ps5/input/pw_usb_hid.c" -o "$prx/obj/pw_usb_hid.o" || fail "cannot compile pw_usb_hid.c"
+    link_prx winebus dlls/winebus.sys/winebus.so "$prx/obj/winebus_desc.o $prx/obj/pw_usb_hid.o" "$prx/ntdll.shared.elf"
     # nsiproxy's Unix side (patch 1003): the network interface tables iphlpapi
     # reads (GetAdaptersAddresses, GetIfTable), from the driver the game hosts.
     # The SDK's libc has no if_nameindex; pw_nsiproxy_libc builds it from

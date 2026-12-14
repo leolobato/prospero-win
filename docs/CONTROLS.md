@@ -1,17 +1,38 @@
 # Controls
 
-A game can be played with the DualSense, with a USB keyboard and mouse, or
-both at once. How the DualSense behaves is set per game by an input preset.
+A game can use the DualSense, a USB keyboard and mouse, and an optional USB
+joystick together. An input preset controls how the DualSense behaves.
 
 ## USB keyboard and mouse
 
 Plug them into the PS5 and they work in every game, alongside the
 controller. You can plug them in after the game has started; the app looks
-for them every few seconds. Keys reach the game just as they would on a PC,
-modifiers included (Ctrl, Shift, Alt, the Windows keys), and the mouse moves
+for them every few seconds. The game receives left and right Ctrl, Shift,
+Alt and Windows keys separately, even when pressed alone. The mouse moves
 the same pointer the DualSense's stick does. The vertical mouse wheel is
 forwarded as Windows wheel input (one detent is 120 units). Horizontal scrolling and Logitech-specific gestures are not
 yet supported.
+
+## USB joystick (experimental)
+
+Connect the device before starting the game. To enable one input-only HID
+joystick or gamepad, set `PW_USB_HID` to its USB vendor and product IDs
+(four hexadecimal digits each) in the game's profile. For example, for
+an EdgeTX radio in USB joystick mode with ID `1209:4F54`, use
+
+```ini
+[debug]
+env = PW_USB_HID=1209:4F54
+```
+
+Wine passes the device's report descriptor and input reports to HID and
+DirectInput alongside the emulated controller. Games that only read XInput
+won't see the joystick. Remove the variable to disable USB joystick access.
+
+The first available matching interface must have a single joystick or
+gamepad application and an interrupt input endpoint. The reader skips
+boot keyboards and mice, leaves busy interfaces alone and sends no output
+or feature reports. Reconnect and restart the game after unplugging.
 
 ## The DualSense
 

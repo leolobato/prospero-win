@@ -860,6 +860,9 @@ static void test_debug_env(void)
     PwGameEnv env[PW_GAME_DEBUG_ENV_MAX];
 
     assert(parse(APP, &p) == PW_OK && p.debug_env_count == 0 && pw_game_debug_env(&p, env) == 0);
+    assert(parse(APP "[debug]\nenv = PW_USB_HID=1209:4F54\n", &p) == PW_OK);
+    assert(pw_game_debug_env(&p, env) == 1 && !strcmp(env[0].name, "PW_USB_HID") &&
+           !strcmp(env[0].value, "1209:4F54"));
     assert(parse(APP "[debug]\nwinedebug = +fps\nenv = PW_NATIVE_PROFILE=1\n"
                  "env = PW_VK_BATCH_STATS=1\nenv = DXVK_LOG_PATH=C:/logs\nenv = MESA_LOADER_DRIVER_OVERRIDE=zink\n",
                  &p) == PW_OK);

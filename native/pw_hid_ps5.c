@@ -187,6 +187,9 @@ int sceKernelDlsym(int32_t handle, const char *symbol, void **address);
  * title, does so on hardware). */
 static const struct { const char *name; uint16_t id; } sysmodules[] = {
     { "libSceKeyboard", 0x0106 }, { "libSceMouse", 0x00a9 },
+    /* The profile is read after the grant, when loading this returns
+     * ESDKVERSION. Only winebus with PW_USB_HID set initializes USB. */
+    { "libSceUsbd", 0x00b7 },
 };
 
 /* The system's handle for a module it loaded, by its id (measured on the

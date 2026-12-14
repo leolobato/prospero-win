@@ -73,7 +73,7 @@ int pw_hid_ps5_mouse_records(const uint8_t *records, int count, int32_t *dx, int
 
 /* The system's functions, on the console. */
 const PwHidPs5Ops *pw_hid_ps5_system_ops(void (*log)(const char *line));
-/* Loads both modules early: before the title's /data grant, since a title
+/* Loads the input modules early: before the title's /data grant, since a title
  * whose credentials changed is reported to fail to load system modules. */
 void pw_hid_ps5_preload(void (*log)(const char *line));
 #endif

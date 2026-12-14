@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Mon, 14 Dec 2026 19:00:00 +0100
+Subject: [PATCH] winebus: Forward a selected USB joystick on PS5.
+
+An opt-in USB controller keeps its VID, PID, HID descriptor and input
+reports beside the title's emulated pads. Do not translate its axes to
+XInput or prefer an SDL device that cannot exist on this bus. Let the
+host's HID class add the leading zero for reports without an ID.
+---
+ dlls/winebus.sys/bus_ps5.c | 160 ++++++++++++++++++++++++++++++++++++++++++++-
+ dlls/winebus.sys/main.c    |  16 +++--
+ dlls/winebus.sys/unixlib.h |   3 +
+ 3 files changed, 173 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winebus.sys/bus_ps5.c b/dlls/winebus.sys/bus_ps5.c
+index cf342b5..31304d5 100644
+--- a/dlls/winebus.sys/bus_ps5.c
++++ b/dlls/winebus.sys/bus_ps5.c
+@@ -42,6 +42,9 @@
+ #include "wine/debug.h"
+ 
+ #include "unix_private.h"
++#ifdef __PROSPERO__
++#include "pw_usb_hid.h"
++#endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+@@ -303,6 +306,136 @@ static void ps5_notice_later(void)
+     ps5_notice_last = now + PS5_NOTICE_LAST_NS;
+ }
+ 
++#ifdef __PROSPERO__
++/* One selected USB joystick alongside the title's virtual pads. The
++ * descriptor and transfers are the device's own, as for a hidraw device.
++ * No writes, feature requests or haptics go to the USB device. */
++struct ps5_usb_device
++{
++    struct unix_device unix_device;
++    PwUsbHid hid;
++    BOOL started;
++    BOOL removed;
++};
++
++static struct ps5_usb_device *ps5_usb;
++
++static void ps5_usb_destroy(struct unix_device *iface)
++{
++    struct ps5_usb_device *impl = CONTAINING_RECORD(iface, struct ps5_usb_device, unix_device);
++
++    pw_usb_hid_close(&impl->hid);
++}
++
++static NTSTATUS ps5_usb_start(struct unix_device *iface)
++{
++    struct ps5_usb_device *impl = CONTAINING_RECORD(iface, struct ps5_usb_device, unix_device);
++
++    pthread_mutex_lock(&ps5_cs);
++    impl->started = TRUE;
++    pthread_mutex_unlock(&ps5_cs);
++    return STATUS_SUCCESS;
++}
++
++static void ps5_usb_stop(struct unix_device *iface)
++{
++    struct ps5_usb_device *impl = CONTAINING_RECORD(iface, struct ps5_usb_device, unix_device);
++
++    pthread_mutex_lock(&ps5_cs);
++    if (ps5_usb == impl) ps5_usb = NULL;
++    pw_usb_hid_close(&impl->hid);
++    pthread_mutex_unlock(&ps5_cs);
++}
++
++static NTSTATUS ps5_usb_descriptor(struct unix_device *iface, BYTE *buffer, UINT length, UINT *out_length)
++{
++    struct ps5_usb_device *impl = CONTAINING_RECORD(iface, struct ps5_usb_device, unix_device);
++
++    *out_length = impl->hid.length;
++    if (length < impl->hid.length) return STATUS_BUFFER_TOO_SMALL;
++    memcpy(buffer, impl->hid.descriptor, impl->hid.length);
++    return STATUS_SUCCESS;
++}
++
++static void ps5_usb_unsupported(struct unix_device *iface, HID_XFER_PACKET *packet, IO_STATUS_BLOCK *io)
++{
++    io->Information = 0;
++    io->Status = STATUS_NOT_SUPPORTED;
++}
++
++static const struct raw_device_vtbl ps5_usb_vtbl =
++{
++    ps5_usb_destroy,
++    ps5_usb_start,
++    ps5_usb_stop,
++    ps5_usb_descriptor,
++    ps5_usb_unsupported,
++    ps5_usb_unsupported,
++    ps5_usb_unsupported,
++};
++
++static void ps5_usb_create(void)
++{
++    const char *selection = getenv("PW_USB_HID");
++    struct device_desc desc =
++    {
++        .uid = PS5_USB_JOYSTICK_UID,
++        .bus_id = 0x030000,
++        .bus_type = BUS_TYPE_USB,
++        .is_hidraw = TRUE,
++        .manufacturer = {'U','S','B',0},
++        .product = {'U','S','B',' ','H','I','D',' ','c','o','n','t','r','o','l','l','e','r',0},
++        .serialnumber = {'U','S','B','1',0},
++    };
++    struct ps5_usb_device *impl;
++
++    if (!selection || !*selection) return;
++    if (!(impl = raw_device_create(&ps5_usb_vtbl, sizeof(*impl)))) return;
++    if (!pw_usb_hid_open(&impl->hid, selection))
++    {
++        WARN("no available USB joystick for %s\n", debugstr_a(selection));
++        free(impl);
++        return;
++    }
++    desc.vid = impl->hid.vid;
++    desc.pid = impl->hid.pid;
++    desc.version = impl->hid.version;
++    desc.input = impl->hid.interface_number;
++    if (!bus_event_queue_device_created(&event_queue, &impl->unix_device, &desc))
++    {
++        pw_usb_hid_close(&impl->hid);
++        free(impl);
++        return;
++    }
++    ps5_usb = impl;
++    TRACE("USB joystick %04x:%04x interface %u\n", desc.vid, desc.pid, desc.input);
++}
++
++/* The bus thread owns the bounded interrupt read. The title's frame
++ * loop never waits for a report. A failed transfer removes this device
++ * until the next launch, even if a button was held at unplug. */
++static void ps5_usb_poll(void)
++{
++    BYTE packet[PW_USB_PACKET_MAX];
++    int length;
++
++    if (!ps5_usb || !ps5_usb->started) return;
++    if (!ps5_usb->removed)
++    {
++        length = pw_usb_hid_read(&ps5_usb->hid, packet);
++        if (length > 0) bus_event_queue_input_report(&event_queue, &ps5_usb->unix_device, packet, length);
++        if (length >= 0) return;
++        pw_usb_hid_close(&ps5_usb->hid);
++        ps5_usb->removed = TRUE;
++    }
++    if (bus_event_queue_device_removed(&event_queue, &ps5_usb->unix_device))
++    {
++        ps5_usb = NULL;
++        ps5_notice_later();
++    }
++}
++#endif
++
+ /* Called with ps5_cs. */
+ static void ps5_rumble(struct ps5_device *impl, UINT32 left, UINT32 right)
+ {
+@@ -769,6 +902,9 @@ static void ps5_poll(void)
+         }
+     }
+ 
++#ifdef __PROSPERO__
++    ps5_usb_poll();
++#endif
+     if (title_pad_notify && ps5_notice_first && monotonic_ns() >= ps5_notice_first)
+     {
+         title_pad_notify();
+@@ -799,8 +935,21 @@ NTSTATUS ps5_bus_init(void *args)
+ 
+     pthread_mutex_lock(&ps5_cs);
+     ps5_stopping = FALSE;
++#ifdef __PROSPERO__
++    /* Queue the USB interface before the virtual pad the game waits for. */
++    ps5_usb_create();
++#endif
+     if (!(ps5_pad = ps5_device_create(0)))
+     {
++#ifdef __PROSPERO__
++        if (ps5_usb)
++        {
++            bus_event_queue_destroy(&event_queue);
++            pw_usb_hid_close(&ps5_usb->hid);
++            free(ps5_usb);
++            ps5_usb = NULL;
++        }
++#endif
+         pthread_mutex_unlock(&ps5_cs);
+         return STATUS_NO_MEMORY;
+     }
+@@ -820,6 +969,7 @@ NTSTATUS ps5_bus_wait(void *args)
+ {
+     struct bus_event *result = args;
+     struct timespec deadline;
++    long interval;
+ 
+     /* cleanup previously returned event */
+     bus_event_cleanup(result);
+@@ -834,7 +984,11 @@ NTSTATUS ps5_bus_wait(void *args)
+         }
+ 
+         clock_gettime(CLOCK_REALTIME, &deadline);
+-        deadline.tv_nsec += PS5_POLL_NS;
++        interval = PS5_POLL_NS;
++#ifdef __PROSPERO__
++        if (ps5_usb && ps5_usb->started) interval = 1000000; /* plus the interrupt wait */
++#endif
++        deadline.tv_nsec += interval;
+         if (deadline.tv_nsec >= 1000000000)
+         {
+             deadline.tv_sec++;
+@@ -846,6 +1000,10 @@ NTSTATUS ps5_bus_wait(void *args)
+ 
+     TRACE("PS5 main loop exiting\n");
+     bus_event_queue_destroy(&event_queue);
++#ifdef __PROSPERO__
++    if (ps5_usb) pw_usb_hid_close(&ps5_usb->hid);
++    ps5_usb = NULL;
++#endif
+     pthread_mutex_unlock(&ps5_cs);
+     return STATUS_SUCCESS;
+ }
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index d4b607a..5669b1e 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -529,7 +529,7 @@ static DWORD check_bus_option(const WCHAR *option, DWORD default_value)
+     return default_value;
+ }
+ 
+-static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, UINT buttons)
++static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages, UINT buttons, BOOL ps5_usb)
+ {
+     char buffer[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data[1024])];
+     KEY_VALUE_PARTIAL_INFORMATION *info = (KEY_VALUE_PARTIAL_INFORMATION *)buffer;
+@@ -562,6 +562,9 @@ static BOOL is_hidraw_enabled(WORD vid, WORD pid, const USAGE_AND_PAGE *usages,
+     }
+     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
+ 
++    /* The selected PS5 USB joystick has no SDL or evdev alternative.
++     * Respect the global and per-device hidraw settings above. */
++    if (ps5_usb) return TRUE;
+     if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
+     if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
+     if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
+@@ -728,17 +731,19 @@ static void process_hid_report(DEVICE_OBJECT *device, BYTE *report_buf, DWORD re
+ 
+     RtlEnterCriticalSection(&ext->cs);
+ 
+-    if (ext->state != DEVICE_STATE_STARTED)
++    if (ext->state != DEVICE_STATE_STARTED || !ext->collection_desc.ReportIDsLength)
+     {
++        RtlFreeHeap(GetProcessHeap(), 0, report);
+         RtlLeaveCriticalSection(&ext->cs);
+         return;
+     }
+ 
+     if (!ext->collection_desc.ReportIDs[0].ReportID) last_report = ext->last_reports[0];
+     else last_report = ext->last_reports[report_buf[0]];
+-    if (!last_report)
++    if (!last_report || report_len > last_report->length)
+     {
+-        WARN("Ignoring report with unexpected id %#x\n", *report_buf);
++        WARN("Ignoring report with unexpected id %#x or length %lu\n", *report_buf, report_len);
++        RtlFreeHeap(GetProcessHeap(), 0, report);
+         RtlLeaveCriticalSection(&ext->cs);
+         return;
+     }
+@@ -990,7 +995,8 @@ static DWORD CALLBACK bus_main_thread(void *args)
+             UINT buttons;
+ 
+             usages = get_device_usages(event->device, &buttons);
+-            if (!desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons))
++            if (!desc.is_hidraw != !is_hidraw_enabled(desc.vid, desc.pid, &usages, buttons,
++                                                     bus.init_code == ps5_init && desc.uid == PS5_USB_JOYSTICK_UID))
+             {
+                 struct device_remove_params params = {.device = event->device};
+                 WARN("ignoring %shidraw device %04x:%04x with usages %04x:%04x\n", desc.is_hidraw ? "" : "non-",
+diff --git a/dlls/winebus.sys/unixlib.h b/dlls/winebus.sys/unixlib.h
+index 30b2f4e..c99a9e5 100644
+--- a/dlls/winebus.sys/unixlib.h
++++ b/dlls/winebus.sys/unixlib.h
+@@ -31,6 +31,9 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ 
++/* On the PS5 bus emulated pads have uid zero, including DualShock 4 pads. */
++#define PS5_USB_JOYSTICK_UID 1
++
+ struct device_desc
+ {
+     UINT vid;
