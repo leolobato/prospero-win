@@ -32,18 +32,19 @@ static void test_keyboard(void)
     n = pw_hid_keyboard_events(&a, &b, e, 32);
     assert(n == 1 && !e[0].down && e[0].code == 'A');
 
-    /* Left Ctrl, then right Ctrl too: one VK_CONTROL press; releasing the
-     * left one keeps it held, releasing both releases it. */
+    /* Both sides of Ctrl can be down. Each changes independently. */
     memset(&a, 0, sizeof(a)); b = a; b.modifiers = 0x01;
     n = pw_hid_keyboard_events(&a, &b, e, 32);
-    assert(n == 1 && e[0].down && e[0].code == 0x11);
+    assert(n == 1 && e[0].down && e[0].code == 0xa2);
     a = b; b.modifiers = 0x11;
-    assert(pw_hid_keyboard_events(&a, &b, e, 32) == 0);
+    n = pw_hid_keyboard_events(&a, &b, e, 32);
+    assert(n == 1 && e[0].down && e[0].code == 0xa3);
     a = b; b.modifiers = 0x10;
-    assert(pw_hid_keyboard_events(&a, &b, e, 32) == 0);
+    n = pw_hid_keyboard_events(&a, &b, e, 32);
+    assert(n == 1 && !e[0].down && e[0].code == 0xa2);
     a = b; b.modifiers = 0;
     n = pw_hid_keyboard_events(&a, &b, e, 32);
-    assert(n == 1 && !e[0].down && e[0].code == 0x11);
+    assert(n == 1 && !e[0].down && e[0].code == 0xa3);
     /* The Windows keys are separate keys. */
     a = b; b.modifiers = 0x88;
     n = pw_hid_keyboard_events(&a, &b, e, 32);

@@ -139,6 +139,22 @@ static void test_open_and_poll(void)
     assert(pw_hid_ps5_open(&hid, &ops, 1000) == PW_OK && opened_user == 1000);
     assert(hid.keyboard == 3 && hid.mouse == 4 && merged_calls == 2 && merged_flags[0] == 1 && !merged_flags[1]);
 
+    /* No ordinary key usages. A held modifier yields one down and one up,
+     * with enough information for Wine to choose the right scan code. */
+    static const uint16_t vk[] = { 0xa2, 0xa0, 0xa4, 0x5b, 0xa3, 0xa1, 0xa5, 0x5c };
+    for (unsigned bit = 0; bit < 8; bit++) {
+        keyboard(1u << bit, NULL, 0);
+        pw_hid_ps5_poll(&hid, &poll);
+        assert(poll.count == 1 && poll.events[0].kind == PW_HID_EVENT_KEY &&
+               poll.events[0].down && poll.events[0].code == vk[bit]);
+        pw_hid_ps5_poll(&hid, &poll);
+        assert(!poll.count);
+        keyboard(0, NULL, 0);
+        pw_hid_ps5_poll(&hid, &poll);
+        assert(poll.count == 1 && !poll.events[0].down && poll.events[0].code == vk[bit]);
+    }
+    hid.keyboard_dumps = 0;
+
     /* Ctrl+W pressed with a click and motion, then everything released. */
     keyboard(0x01, w, 1);
     mouse(0, 1, PW_HID_MOUSE_LEFT, 7, -2, 0);
@@ -146,7 +162,7 @@ static void test_open_and_poll(void)
     lines = 0;
     pw_hid_ps5_poll(&hid, &poll);
     assert(poll.count == 3 && poll.dx == 7 && poll.dy == -2);
-    assert(poll.events[0].kind == PW_HID_EVENT_KEY && poll.events[0].code == 0x11 && poll.events[0].down);
+    assert(poll.events[0].kind == PW_HID_EVENT_KEY && poll.events[0].code == 0xa2 && poll.events[0].down);
     assert(poll.events[1].code == 'W' && poll.events[1].down);
     assert(poll.events[2].kind == PW_HID_EVENT_BUTTON && poll.events[2].code == 0 && poll.events[2].down);
     assert(lines == 2);                                   /* the first data is dumped */
@@ -155,7 +171,7 @@ static void test_open_and_poll(void)
     mouse(0, 2, 0, 0, 0, 0);
     pw_hid_ps5_poll(&hid, &poll);
     assert(poll.count == 3 && !poll.events[0].down && poll.events[0].code == 'W' &&
-           poll.events[1].code == 0x11 && !poll.events[2].down);
+           poll.events[1].code == 0xa2 && !poll.events[2].down);
     assert(lines == 3);                                   /* an empty keyboard is not dumped */
 
     /* No new records: nothing changes. */

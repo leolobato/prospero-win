@@ -38,9 +38,9 @@ static const uint8_t usage_vk[0x66] = {
     [0x65] = 0x5d,  /* Application */
 };
 
-/* Modifier bits to virtual keys: Ctrl, Shift, Alt, Windows, left then
- * right. The generic keys (VK_CONTROL...) are what games test. */
-static const uint8_t modifier_vk[8] = { 0x11, 0x10, 0x12, 0x5b, 0x11, 0x10, 0x12, 0x5c };
+/* Ctrl, Shift, Alt and Windows, left then right. Wine needs the side
+ * to generate the scan code and extended flag, even for a lone modifier. */
+static const uint8_t modifier_vk[8] = { 0xa2, 0xa0, 0xa4, 0x5b, 0xa3, 0xa1, 0xa5, 0x5c };
 
 uint16_t pw_hid_usage_vk(uint8_t usage)
 {
@@ -52,14 +52,6 @@ static int holds(const PwHidKeyboard *k, uint8_t usage)
     for (size_t i = 0; i < PW_HID_KEYS; i++)
         if (k->keys[i] == usage) return 1;
     return 0;
-}
-
-/* Ctrl, Shift and Alt share one virtual key for both sides, so theirs is
- * still held while the other side is; the Windows keys have one each. */
-static int modifier_held(uint8_t modifiers, unsigned bit)
-{
-    if ((bit & 3u) == 3u) return modifiers >> bit & 1u;
-    return (modifiers >> bit & 1u) || (modifiers >> ((bit + 4) & 7) & 1u);
 }
 
 static size_t put(PwHidEvent *out, size_t count, size_t capacity, uint8_t kind, uint8_t down,
@@ -83,13 +75,11 @@ size_t pw_hid_keyboard_events(const PwHidKeyboard *previous, const PwHidKeyboard
             count = put(out, count, capacity, PW_HID_EVENT_KEY, 0, pw_hid_usage_vk(usage));
     }
     for (unsigned bit = 0; bit < 8; bit++) {
-        if ((previous->modifiers >> bit & 1u) && !(current->modifiers >> bit & 1u) &&
-            !modifier_held(current->modifiers, bit))
+        if ((previous->modifiers >> bit & 1u) && !(current->modifiers >> bit & 1u))
             count = put(out, count, capacity, PW_HID_EVENT_KEY, 0, modifier_vk[bit]);
     }
     for (unsigned bit = 0; bit < 8; bit++) {
-        if (!(previous->modifiers >> bit & 1u) && (current->modifiers >> bit & 1u) &&
-            !modifier_held(previous->modifiers, bit))
+        if (!(previous->modifiers >> bit & 1u) && (current->modifiers >> bit & 1u))
             count = put(out, count, capacity, PW_HID_EVENT_KEY, 1, modifier_vk[bit]);
     }
     for (size_t i = 0; i < PW_HID_KEYS; i++) {
