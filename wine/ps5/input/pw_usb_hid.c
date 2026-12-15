@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include "pw_usb_hid.h"
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 int sceSysmoduleGetModuleHandleInternal(uint32_t id, int32_t *module);
@@ -190,7 +192,7 @@ int pw_usb_hid_open(PwUsbHid *hid, const char *selection)
 int pw_usb_hid_read(PwUsbHid *hid, uint8_t packet[PW_USB_PACKET_MAX])
 {
     int got = 0, size;
-    int status = hid->interrupt(hid->handle, hid->endpoint, packet, hid->packet_size, &got, 4);
+    int status = hid->interrupt(hid->handle, hid->endpoint, packet, hid->packet_size, &got, 100);
     if ((uint32_t)status == 0x80240007u) return 0; /* sceUsbd timeout */
     if (status) return -1;
     if (got <= 0 || got > hid->packet_size) return 0;
@@ -198,9 +200,103 @@ int pw_usb_hid_read(PwUsbHid *hid, uint8_t packet[PW_USB_PACKET_MAX])
     return got >= size ? size : 0;
 }
 
+/* A 4 ms interrupt timeout lost alternate reports from a 20 Hz joystick
+ * on hardware. Keep a longer read outstanding without holding the bus
+ * lock or delaying pad input. Only the reader calls into the USB driver. */
+enum { USB_QUEUE_SIZE = 32 };
+struct PwUsbReader {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t space;
+    int stop, failed;
+    unsigned first, count;
+    struct {
+        unsigned length;
+        uint8_t bytes[PW_USB_PACKET_MAX];
+    } queue[USB_QUEUE_SIZE];
+};
+
+static void *read_reports(void *arg)
+{
+    PwUsbHid *hid = arg;
+    struct PwUsbReader *r = hid->reader;
+    uint8_t data[PW_USB_PACKET_MAX];
+
+    pthread_mutex_lock(&r->lock);
+    for (;;) {
+        while (!r->stop && r->count == USB_QUEUE_SIZE)
+            pthread_cond_wait(&r->space, &r->lock);
+        if (r->stop) break;
+        pthread_mutex_unlock(&r->lock);
+        int n = pw_usb_hid_read(hid, data);
+        pthread_mutex_lock(&r->lock);
+        if (n < 0) {
+            r->failed = 1;
+            break;
+        }
+        if (!n) continue;
+        unsigned next = (r->first + r->count) % USB_QUEUE_SIZE;
+        memcpy(r->queue[next].bytes, data, n);
+        r->queue[next].length = n;
+        r->count++;
+    }
+    pthread_mutex_unlock(&r->lock);
+    return NULL;
+}
+
+static int start_reader(PwUsbHid *hid)
+{
+    struct PwUsbReader *r = calloc(1, sizeof(*r));
+    if (!r) return -1;
+    if (pthread_mutex_init(&r->lock, NULL)) goto fail;
+    if (pthread_cond_init(&r->space, NULL)) goto destroy_lock;
+    hid->reader = r;
+    if (!pthread_create(&r->thread, NULL, read_reports, hid)) return 0;
+    hid->reader = NULL;
+    pthread_cond_destroy(&r->space);
+destroy_lock:
+    pthread_mutex_destroy(&r->lock);
+fail:
+    free(r);
+    return -1;
+}
+
+int pw_usb_hid_poll(PwUsbHid *hid, uint8_t packet[PW_USB_PACKET_MAX])
+{
+    struct PwUsbReader *r = hid->reader;
+    if (!hid->handle) return -1;
+    if (!r) return start_reader(hid);
+    pthread_mutex_lock(&r->lock);
+    int n = r->failed ? -1 : 0;
+    if (r->count) {
+        n = r->queue[r->first].length;
+        memcpy(packet, r->queue[r->first].bytes, n);
+        r->first = (r->first + 1) % USB_QUEUE_SIZE;
+        if (r->count-- == USB_QUEUE_SIZE) pthread_cond_signal(&r->space);
+    }
+    pthread_mutex_unlock(&r->lock);
+    return n;
+}
+
+static void stop_reader(PwUsbHid *hid)
+{
+    struct PwUsbReader *r = hid->reader;
+    if (!r) return;
+    pthread_mutex_lock(&r->lock);
+    r->stop = 1;
+    pthread_cond_signal(&r->space);
+    pthread_mutex_unlock(&r->lock);
+    pthread_join(r->thread, NULL);
+    pthread_cond_destroy(&r->space);
+    pthread_mutex_destroy(&r->lock);
+    free(r);
+    hid->reader = NULL;
+}
+
 void pw_usb_hid_close(PwUsbHid *hid)
 {
     if (!hid->handle) return;
+    stop_reader(hid);
     hid->release(hid->handle, hid->interface_number);
     hid->close(hid->handle);
     hid->handle = NULL;

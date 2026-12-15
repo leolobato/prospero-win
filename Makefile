@@ -102,7 +102,7 @@ $(BUILD)/test_vk_replay: wine/ps5/pw_vk_replay.h
 $(eval $(call test_rule,test_vk_codec,tests/test_vk_codec.c wine/ps5/vulkan/pw_vk_codec.c,-Iwine/ps5/vulkan))
 $(eval $(call test_rule,test_vk_wire,tests/test_vk_wire.c wine/ps5/pw_vk_wire.c wine/ps5/pw_vk_template_cache.c,-Iwine/ps5))
 $(eval $(call test_rule,test_pw_wine_library,tests/test_pw_wine_library.c native/pw_wine_library.c src/pw_game_profile.c src/pw_steam_view.c src/pw_app_profile.c src/pw_profile_catalog.c,-D_DEFAULT_SOURCE))
-$(eval $(call test_rule,test_pw_usb_hid,tests/test_pw_usb_hid.c wine/ps5/input/pw_usb_hid.c,-Iwine/ps5/input))
+$(eval $(call test_rule,test_pw_usb_hid,tests/test_pw_usb_hid.c wine/ps5/input/pw_usb_hid.c,-pthread -Iwine/ps5/input))
 $(BUILD)/test_pw_usb_hid: wine/ps5/input/pw_usb_hid.h
 $(eval $(call test_rule,test_pw_hid,tests/test_pw_hid.c src/pw_hid.c,))
 $(eval $(call test_rule,test_pw_spinner,tests/test_pw_spinner.c src/pw_spinner.c,))

@@ -1,6 +1,10 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include "../wine/ps5/input/pw_usb_hid.h"
 #include <assert.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -60,7 +64,7 @@ static int control(void *h, uint8_t type, uint8_t request, uint16_t value, uint1
 }
 static int interrupt(void *h, uint8_t ep, uint8_t *data, int size, int *count, unsigned timeout)
 {
-    assert(h == &device && ep == 0x82 && size == 32 && timeout && timeout <= 5);
+    assert(h == &device && ep == 0x82 && size == 32 && timeout > 50 && timeout <= 150);
     memcpy(data, packet, sizeof(packet));
     *count = got;
     return status;
@@ -91,6 +95,92 @@ int sceKernelDlsym(int32_t module, const char *name, void **address)
     SYMBOL(InterruptTransfer, interrupt)
 #undef SYMBOL
     return -1;
+}
+
+static pthread_t bus_thread;
+static atomic_int produced;
+static int burst(void *h, uint8_t ep, uint8_t *data, int size, int *count, unsigned timeout)
+{
+    assert(!pthread_equal(bus_thread, pthread_self()));
+    assert(h == &device && ep == 0x82 && size == 32 && timeout > 50 && timeout <= 150);
+    int n = atomic_fetch_add(&produced, 1);
+    if (!n) return (int)0x80240007u; /* idle before the first report */
+    if (n > 415) return (int)0x80240004u; /* unplug with reports queued */
+    memset(data, 0, 19);
+    data[0] = n;
+    data[1] = n >> 8;
+    *count = 19;
+    return 0;
+}
+
+static atomic_int entered, resume, finished, closing;
+
+static int gated_read(void *h, uint8_t ep, uint8_t *data, int size, int *count, unsigned timeout)
+{
+    assert(h == &device && ep == 0x82 && data && size == 32 && timeout);
+    atomic_store(&entered, 1);
+    while (!atomic_load(&resume)) sched_yield();
+    *count = 0;
+    atomic_store(&finished, 1);
+    return (int)0x80240004u;
+}
+
+static int checked_release(void *h, int i)
+{
+    assert(atomic_load(&finished));
+    return release(h, i);
+}
+
+static void *close_during_read(void *arg)
+{
+    atomic_store(&closing, 1);
+    pw_usb_hid_close(arg);
+    return NULL;
+}
+
+static void test_reader(void)
+{
+    PwUsbHid hid;
+    uint8_t buf[PW_USB_PACKET_MAX];
+    alarm(10); /* Bound blocked poll, full-queue and join regressions. */
+    bus_thread = pthread_self();
+    setup(radio, sizeof(radio));
+    for (int run = 0; run < 2; run++) {
+        atomic_store(&produced, 0);
+        assert(pw_usb_hid_open(&hid, "1209:4F54"));
+        hid.interrupt = burst;
+        assert(!pw_usb_hid_poll(&hid, buf));
+        while (atomic_load(&produced) < 33) {
+            sched_yield();
+        }
+        if (!run) {
+            int received = 0;
+            for (;;) {
+                int n = pw_usb_hid_poll(&hid, buf);
+                if (n < 0) break;
+                if (!n) { sched_yield(); continue; }
+                received++;
+                assert(n == 19 && (buf[0] | (buf[1] << 8)) == received);
+            }
+            assert(received == 415);
+        }
+        /* The second run stops with a full queue and no consumer. */
+        pw_usb_hid_close(&hid);
+        assert(!hid.reader && pw_usb_hid_poll(&hid, buf) < 0);
+    }
+    pthread_t closer;
+    assert(pw_usb_hid_open(&hid, "1209:4F54"));
+    hid.interrupt = gated_read;
+    hid.release = checked_release;
+    assert(!pw_usb_hid_poll(&hid, buf));
+    while (!atomic_load(&entered)) sched_yield();
+    assert(!pw_usb_hid_poll(&hid, buf)); /* No wait for the in-flight transfer. */
+    assert(!pthread_create(&closer, NULL, close_during_read, &hid));
+    while (!atomic_load(&closing)) sched_yield();
+    atomic_store(&resume, 1);
+    assert(!pthread_join(closer, NULL));
+    assert(!lists && inits == exits && opens == closes && releases == 5);
+    alarm(0);
 }
 
 int main(void)
@@ -144,6 +234,7 @@ int main(void)
     assert(pw_usb_hid_read(&hid, buf) < 0);
     pw_usb_hid_close(&hid);
     assert(!lists && inits == exits && opens == closes && releases == 2);
+    test_reader();
     puts("USB HID passed: selection, composite interfaces, descriptors, reports, cleanup");
     return 0;
 }

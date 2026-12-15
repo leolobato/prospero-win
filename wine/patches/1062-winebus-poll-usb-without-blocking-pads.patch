@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Tue, 15 Dec 2026 10:50:00 +0100
+Subject: [PATCH] winebus: Poll queued USB reports without blocking pads on PS5.
+
+Leave interrupt transfers to the USB reader. Drain pending reports on
+the bus thread so the event queue and device lifetime stay serialized.
+---
+diff --git a/dlls/winebus.sys/bus_ps5.c b/dlls/winebus.sys/bus_ps5.c
+--- a/dlls/winebus.sys/bus_ps5.c
++++ b/dlls/winebus.sys/bus_ps5.c
+@@ -411,8 +411,8 @@
+     TRACE("USB joystick %04x:%04x interface %u\n", desc.vid, desc.pid, desc.input);
+ }
+
+-/* The bus thread owns the bounded interrupt read. The title's frame
+- * loop never waits for a report. A failed transfer removes this device
++/* Drain a bounded batch of reports each tick so a burst cannot starve
++ * the other controllers. A failed transfer removes this device
+  * until the next launch, even if a button was held at unplug. */
+ static void ps5_usb_poll(void)
+ {
+@@ -422,8 +422,13 @@
+     if (!ps5_usb || !ps5_usb->started) return;
+     if (!ps5_usb->removed)
+     {
+-        length = pw_usb_hid_read(&ps5_usb->hid, packet);
+-        if (length > 0) bus_event_queue_input_report(&event_queue, &ps5_usb->unix_device, packet, length);
++        unsigned int i;
++        for (i = 0; i < 16; ++i)
++        {
++            length = pw_usb_hid_poll(&ps5_usb->hid, packet);
++            if (length <= 0) break;
++            bus_event_queue_input_report(&event_queue, &ps5_usb->unix_device, packet, length);
++        }
+         if (length >= 0) return;
+         pw_usb_hid_close(&ps5_usb->hid);
+         ps5_usb->removed = TRUE;
+@@ -986,7 +991,7 @@
+         clock_gettime(CLOCK_REALTIME, &deadline);
+         interval = PS5_POLL_NS;
+ #ifdef __PROSPERO__
+-        if (ps5_usb && ps5_usb->started) interval = 1000000; /* plus the interrupt wait */
++        if (ps5_usb && ps5_usb->started) interval = 1000000;
+ #endif
+         deadline.tv_nsec += interval;
+         if (deadline.tv_nsec >= 1000000000)
