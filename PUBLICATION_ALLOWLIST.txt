@@ -917,3 +917,4 @@ wine/ps5/input/pw_usb_hid.c
 wine/ps5/input/pw_usb_hid.h
 wine/patches/1061-winebus-ps5-forward-a-selected-usb-joystick.patch
 wine/patches/1062-winebus-poll-usb-without-blocking-pads.patch
+wine/patches/1063-winebus-forward-multiple-usb-controllers.patch

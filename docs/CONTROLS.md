@@ -13,26 +13,32 @@ the same pointer the DualSense's stick does. The vertical mouse wheel is
 forwarded as Windows wheel input (one detent is 120 units). Horizontal scrolling and Logitech-specific gestures are not
 yet supported.
 
-## USB joystick (experimental)
+## USB controllers (experimental)
 
-Connect the device before starting the game. To enable one input-only HID
-joystick or gamepad, set `PW_USB_HID` to its USB vendor and product IDs
-(four hexadecimal digits each) in the game's profile. For example, for
-an EdgeTX radio in USB joystick mode with ID `1209:4F54`, use
+Connect controllers before starting the game. USB forwarding is off unless
+the game profile includes a selection. To try up to four compatible devices
+in addition to the emulated pads, use
 
 ```ini
 [debug]
-env = PW_USB_HID=1209:4F54
+env = PW_USB_HID=auto
 ```
 
-Wine passes the device's report descriptor and input reports to HID and
-DirectInput alongside the emulated controller. Games that only read XInput
-won't see the joystick. Remove the variable to disable USB joystick access.
+To restrict discovery, replace `auto` with one to four distinct vendor and
+product pairs in priority order, for example `1209:4F54,CAFE:4C10`. A pair
+selects all matching units within the limit. Identical units without unique
+serials can change order on restart. Reconnect and restart after unplugging.
 
-The first available matching interface must have a single joystick or
-gamepad application and an interrupt input endpoint. The reader skips
-boot keyboards and mice, leaves busy interfaces alone and sends no output
-or feature reports. Reconnect and restart the game after unplugging.
+The original reports go to HID, DirectInput and Raw Input. XInput-only games
+cannot see them. Output, feature reports and force feedback are unsupported.
+Use a single non-boot joystick or gamepad HID interface with interrupt input.
+Devices with multiple HID interfaces or protected controls are skipped.
+
+Both modes exclude all Sony devices (including unrelated models), busy
+interfaces and ambiguous driver-backed controllers except the radio model
+1209:4F54 and lab fixtures. The system reports an active driver even on a
+test radio. There is no reliable mapping from pad handles to USB identities,
+so duplicate prevention for third-party controllers is incomplete.
 
 ## The DualSense
 

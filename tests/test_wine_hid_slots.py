@@ -93,6 +93,16 @@ def main():
     assert "+            if (!desc.is_hidraw != !is_hidraw_enabled(" in usb
     assert "bus.init_code == ps5_init && desc.uid == PS5_USB_JOYSTICK_UID" in usb
     assert "+    if (ps5_usb) return TRUE;" in usb
+    multi = (ROOT / "wine/patches/1063-winebus-forward-multiple-usb-controllers.patch").read_text()
+    assert 'L"HID#VID_054C&PID_09CC"' in multi
+    assert "hosted_interface_enabled( &iface->interface_class, name )" in multi
+    assert "+#define PS5_USB_JOYSTICK_COUNT 4" in multi
+    assert "C_ASSERT(PW_USB_LIMIT == PS5_USB_JOYSTICK_COUNT)" in multi
+    assert "bus.init_code == ps5_init && desc.uid >= PS5_USB_JOYSTICK_UID" in multi
+    assert "desc.uid < PS5_USB_JOYSTICK_UID + PS5_USB_JOYSTICK_COUNT" in multi
+    assert "desc.uid = PS5_USB_JOYSTICK_UID + i" in multi
+    assert "if (ps5_usb[i] == impl) ps5_usb[i] = NULL" in multi
+    assert "pw_usb_set_close(&ps5_usb_set)" in multi
     print("Wine HID slots passed: made while connected, removed when gone, not replaced until stopped")
 
 
