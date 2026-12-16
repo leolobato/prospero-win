@@ -103,6 +103,13 @@ def main():
     assert "desc.uid = PS5_USB_JOYSTICK_UID + i" in multi
     assert "if (ps5_usb[i] == impl) ps5_usb[i] = NULL" in multi
     assert "pw_usb_set_close(&ps5_usb_set)" in multi
+    # A game that enumerates once at start waits for each forwarded USB controller's HID interface too.
+    wait = (ROOT / "wine/patches/1064-ntoskrnl-ps5-wait-for-forwarded-usb-controllers.patch").read_text()
+    assert "+@ cdecl wine_ntoskrnl_host_expect_interface()" in wait
+    assert "InterlockedIncrement( &host_usb_pending )" in wait
+    assert "is_usb_controller( name )" in wait
+    assert "InterlockedDecrement( &host_gamepads ) <= 0 && ReadNoFence( &host_usb_pending ) <= 0" in wait
+    assert "desc.uid < PS5_USB_JOYSTICK_UID + PS5_USB_JOYSTICK_COUNT)\n+                wine_ntoskrnl_host_expect_interface();" in wait
     print("Wine HID slots passed: made while connected, removed when gone, not replaced until stopped")
 
 

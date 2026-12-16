@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Wed, 16 Dec 2026 18:30:00 +0100
+Subject: [PATCH] ntoskrnl: Wait for forwarded USB controllers on PS5.
+
+A game hosting the HID drivers waits up to a timeout (patch 0952) for the
+title's gamepads, so that it finds them when it first looks. A USB
+controller winebus forwards (patch 1063) enabled its HID interface on its
+own, sometimes after the wait had ended for the title's pad: a game that
+enumerated once at start missed it. winebus now tells ntoskrnl about each
+one before the title's pads are made, and the wait also counts its HID
+interface. With no forwarded controller the wait is unchanged.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index a4667bc..a8fde7d 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4388,6 +4388,9 @@ static DWORD WINAPI host_main_loop( void *stop_event )
+ /* How many gamepads to wait for: a game that looks for controllers once at start
+  * must find all that are there. WINE_PS5_HID_PADS, from the title, or one. */
+ static LONG host_gamepads = 1;
++/* USB controllers winebus forwards (PW_USB_HID) still to enable their HID
++ * interface: a game that looks once at start must find them too. */
++static LONG host_usb_pending;
+ 
+ /* The &XI_ gamepad interface winexinput.sys makes for a HID gamepad. */
+ static const GUID GUID_DEVINTERFACE_WINEXINPUT = {0x6c53d5fd, 0x6480, 0x440f, {0xb6, 0x18, 0x47, 0x67, 0x50, 0xc5, 0xe1, 0xa6}};
+@@ -4398,16 +4401,53 @@ static const GUID *host_gamepad_class = &GUID_DEVINTERFACE_WINEXINPUT;
+ 
+ void (WINAPI *hosted_queue_device_event)( const WCHAR *path, DWORD code, const void *data, unsigned int size );
+ 
++/* A forwarded USB controller's interface: winebus names its instance by the
++ * serial USBS or USBI and 16 hex digits. */
++static BOOL is_usb_controller( const UNICODE_STRING *name )
++{
++    const WCHAR *p = name->Buffer, *end = p + name->Length / sizeof(WCHAR);
++    unsigned int i;
++
++    for (; end - p >= 22; p++)
++    {
++        if (p[0] != '&' || towupper( p[1] ) != 'U' || towupper( p[2] ) != 'S' || towupper( p[3] ) != 'B' ||
++            (towupper( p[4] ) != 'S' && towupper( p[4] ) != 'I')) continue;
++        for (i = 5; i < 21; i++)
++            if (!((p[i] >= '0' && p[i] <= '9') || (towupper( p[i] ) >= 'A' && towupper( p[i] ) <= 'F'))) break;
++        if (i == 21 && p[21] == '&') return TRUE;
++    }
++    return FALSE;
++}
++
++/***********************************************************************
++ *           wine_ntoskrnl_host_expect_interface   (Not a Windows API)
++ *
++ * winebus forwards a USB controller: wait for its HID interface too, within
++ * wine_ntoskrnl_host_start's timeout. It is queued before the title's pads,
++ * so their interfaces cannot end the wait first.
++ */
++void CDECL wine_ntoskrnl_host_expect_interface( void )
++{
++    if (host_gamepad && InterlockedCompareExchange( &host_state, 1, 1 ) == 1)
++        InterlockedIncrement( &host_usb_pending );
++}
++
+ void hosted_interface_enabled( const GUID *interface_class, const UNICODE_STRING *name )
+ {
+     /* Generic USB controllers also publish HID interfaces. Only the
+      * emulated DS4 can satisfy the pad barrier in DualShock mode. */
+     static const WCHAR ds4[] = L"HID#VID_054C&PID_09CC";
++    if (host_gamepad && IsEqualGUID( interface_class, &hid_interface_class ) && is_usb_controller( name ))
++    {
++        if (InterlockedDecrement( &host_usb_pending ) <= 0 && ReadNoFence( &host_gamepads ) <= 0)
++            SetEvent( host_gamepad );
++        return;
++    }
+     if (host_gamepad_class != &GUID_DEVINTERFACE_WINEXINPUT &&
+         (name->Length < 4 * sizeof(WCHAR) + sizeof(ds4) - sizeof(WCHAR) ||
+          wcsnicmp( name->Buffer + 4, ds4, ARRAY_SIZE(ds4) - 1 ))) return;
+     if (host_gamepad && IsEqualGUID( interface_class, host_gamepad_class ) &&
+-        InterlockedDecrement( &host_gamepads ) <= 0)
++        InterlockedDecrement( &host_gamepads ) <= 0 && ReadNoFence( &host_usb_pending ) <= 0)
+         SetEvent( host_gamepad );
+ }
+ 
+@@ -4418,8 +4458,9 @@ void hosted_interface_enabled( const GUID *interface_class, const UNICODE_STRING
+  * for a process that cannot start winedevice (a PS5 title's game). Its
+  * devices must already be installed in the registry: there is no service
+  * manager to install them. Waits up to timeout_ms for a gamepad's &XI_
+- * interface, which the device's drivers enable on their own threads, so
+- * that the game finds it when it first looks. (The registry may still list
++ * interface, and for the HID interface of each USB controller winebus
++ * forwards, which the device's drivers enable on their own threads, so
++ * that the game finds them when it first looks. (The registry may still list
+  * it as present from the last run: only its enabling in this process counts.) Only with WINE_NTOSKRNL_HOSTED set,
+  * which also keeps ntoskrnl's exception handler and loader hook (for real
+  * kernel drivers) out of the game's way.
+@@ -4484,7 +4525,8 @@ NTSTATUS CDECL wine_ntoskrnl_host_start( const WCHAR *driver_name, DWORD timeout
+     if (!timeout_ms)
+         TRACE( "%s started\n", debugstr_w(driver_name) );
+     else if (WaitForSingleObject( host_gamepad, timeout_ms ))
+-        WARN( "%s started, no gamepad after %lu ms\n", debugstr_w(driver_name), GetTickCount() - start );
++        WARN( "%s started, no gamepad after %lu ms (%ld USB pending)\n", debugstr_w(driver_name),
++              GetTickCount() - start, ReadNoFence( &host_usb_pending ) );
+     else
+         TRACE( "%s started, gamepad after %lu ms\n", debugstr_w(driver_name), GetTickCount() - start );
+     /* The loop runs for the rest of the process: its stop event is never set. */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 2cac0fb..b803e52 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1722,4 +1722,5 @@
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_ntoskrnl_host_start(wstr long)
+ @ cdecl wine_ntoskrnl_host_load(wstr)
++@ cdecl wine_ntoskrnl_host_expect_interface()
+ @ cdecl wine_enumerate_root_devices(wstr)
+diff --git a/dlls/winebus.sys/main.c b/dlls/winebus.sys/main.c
+index cccf2ec..76c3a33 100644
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -960,6 +960,9 @@ struct bus_main_params
+     struct bus_event *bus_event;
+ };
+ 
++/* ntoskrnl's, for a game that hosts this driver (wine_ntoskrnl_host_start). */
++extern void CDECL wine_ntoskrnl_host_expect_interface(void);
++
+ static DWORD CALLBACK bus_main_thread(void *args)
+ {
+     struct bus_main_params bus = *(struct bus_main_params *)args;
+@@ -1010,6 +1013,10 @@ static DWORD CALLBACK bus_main_thread(void *args)
+                   desc.vid, desc.pid, usages.UsagePage, usages.Usage);
+ 
+             device = bus_create_hid_device(&event->device_created.desc, event->device);
++            /* A game hosting this driver waits for a forwarded USB controller too. */
++            if (device && bus.init_code == ps5_init && desc.uid >= PS5_USB_JOYSTICK_UID &&
++                desc.uid < PS5_USB_JOYSTICK_UID + PS5_USB_JOYSTICK_COUNT)
++                wine_ntoskrnl_host_expect_interface();
+             if (device) IoInvalidateDeviceRelations(bus_pdo, BusRelations);
+             else
+             {
+-- 
+2.56.0

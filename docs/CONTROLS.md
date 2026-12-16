@@ -28,6 +28,9 @@ To restrict discovery, replace `auto` with one to four distinct vendor and
 product pairs in priority order, for example `1209:4F54,CAFE:4C10`. A pair
 selects all matching units within the limit. Identical units without unique
 serials can change order on restart. Reconnect and restart after unplugging.
+The game starts once the forwarded controllers are ready, so a game that
+looks for controllers only at start finds them; that wait shares the
+one-second limit for the emulated pads.
 
 The original reports go to HID, DirectInput and Raw Input. XInput-only games
 cannot see them. Output, feature reports and force feedback are unsupported.
