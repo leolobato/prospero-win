@@ -269,16 +269,11 @@ static int earlier(const Candidate *a, const Candidate *b)
     return a->order < b->order;
 }
 
-/* KernelDriverActive is also 1 for an ordinary HID radio, so it is not a
- * pad identity. Without a selector, reserve driver-backed devices unless
- * known to be radios or lab fixtures. A device the player names is theirs.
- * Never detach a kernel driver. */
-static int driver_exempt(const PwUsbHid *hid)
-{
-    if (hid->vid == 0x1209 && hid->pid == 0x4f54) return 1;
-    return hid->vid == 0xcafe && (hid->pid == 0x4c10 || hid->pid == 0x4c15 || hid->pid == 0x4c20);
-}
-
+/* KernelDriverActive is 1 for every HID device the system has seen, a
+ * plain radio included, so it cannot tell a pad from a joystick. Pads the
+ * system reads are kept out by the Sony vendor ID, by reports(), which
+ * refuses the vendor fields of PlayStation-style layouts, and by a claim the
+ * system refuses. Never detach a kernel driver. */
 /* After the claim: an error, or a driver that was not there at the claim,
  * hands the device back to the system. */
 static int reserved(PwUsbHid *hid, void *handle)
@@ -287,10 +282,10 @@ static int reserved(PwUsbHid *hid, void *handle)
     return active < 0 || active > 1 || active > hid->driver;
 }
 
-static int admit(PwUsbHid *hid, void *handle, int named)
+static int admit(PwUsbHid *hid, void *handle)
 {
     int active = hid->active(handle, hid->interface_number);
-    if (active < 0 || active > 1 || (active && !named && !driver_exempt(hid))) return 0;
+    if (active < 0 || active > 1) return 0;
     hid->driver = (uint8_t)active;
     return 1;
 }
@@ -380,7 +375,7 @@ unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip ski
             continue;
         }
         if (!find_interface(hid, &api, handle)) reason = "protected or unsupported layout";
-        else if (!admit(hid, handle, filters > 0)) reason = "driver active or unknown";
+        else if (!admit(hid, handle)) reason = "driver state unknown";
         else if (api.claim(handle, hid->interface_number)) reason = "busy";
         if (reason) {
             if (skip) skip(c->vid, c->pid, reason);

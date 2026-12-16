@@ -271,18 +271,33 @@ static void test_set(void)
     pw_usb_set_close(&set);
     reserved = 0;
     atomic_store(&owned, 1);
-    /* The system reports a driver on every HID device it has seen. A named
-     * device is the player's choice; auto keeps only known radios. */
+    /* The system reports a driver on every HID device it has seen, so a
+     * driver alone skips nothing, named or automatic. */
     assert(pw_usb_hid_open_all(&set, "1208:4F54", NULL) == 1 && set.devices[0].handle == &other &&
            set.devices[0].driver == 1);
     pw_usb_set_close(&set);
-    assert(pw_usb_hid_open_all(&set, "auto", NULL) == 1 && set.devices[0].handle == &device);
+    assert(pw_usb_hid_open_all(&set, "auto", NULL) == 2);
     pw_usb_set_close(&set);
     descriptor[3] = 4;
-    assert(pw_usb_hid_open_all(&set, "1208:4F54", NULL) == 1);
+    assert(pw_usb_hid_open_all(&set, "auto", NULL) == 2);
     pw_usb_set_close(&set);
-    assert(pw_usb_hid_open_all(&set, "auto", NULL) == 1 && set.devices[0].handle == &device);
+    /* A PlayStation-style layout, as licensed pads copy it, carries vendor
+     * fields: never opened, so the pad is not read twice. */
+    const uint8_t ds4[] = {5,1,9,5,0xa1,1,0x85,1,9,0x30,9,0x31,9,0x32,9,0x35,0x15,0,0x26,0xff,0,0x75,8,0x95,4,
+                           0x81,2,9,0x39,0x15,0,0x25,7,0x35,0,0x46,0x3b,1,0x65,0x14,0x75,4,0x95,1,0x81,0x42,
+                           0x65,0,5,9,0x19,1,0x29,14,0x15,0,0x25,1,0x75,1,0x95,14,0x81,2,
+                           6,0,0xff,9,0x20,0x75,6,0x95,1,0x15,0,0x25,0x7f,0x81,2,0xc0};
+    uint8_t kept[sizeof(radio)];
+    memcpy(kept, descriptor, sizeof(kept));
+    setup(ds4, sizeof(ds4));
+    assert(!pw_usb_hid_open_all(&set, "auto", NULL) && !pw_usb_hid_open_all(&set, "1208:4F54", NULL));
+    setup(ds4, sizeof(ds4) - 16);
+    descriptor[sizeof(ds4) - 16] = 0xc0;
+    config[50] = (uint8_t)(sizeof(ds4) - 15);
+    assert(pw_usb_hid_open_all(&set, "auto", NULL) == 2);
     pw_usb_set_close(&set);
+    setup(kept, sizeof(radio));
+    descriptor[3] = 4;
     atomic_store(&owned, 2);
     assert(!pw_usb_hid_open_all(&set, "1208:4F54", NULL) && !pw_usb_hid_open_all(&set, "auto", NULL));
     atomic_store(&owned, -1);

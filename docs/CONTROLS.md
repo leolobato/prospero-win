@@ -34,12 +34,12 @@ cannot see them. Output, feature reports and force feedback are unsupported.
 Use a single non-boot joystick or gamepad HID interface with interrupt input.
 Devices with multiple HID interfaces or protected controls are skipped.
 
-Both modes exclude all Sony devices (including unrelated models) and busy
-interfaces. The system reports an active driver even on a test radio. With
-`auto`, driver-backed controllers are skipped except the radio model 1209:4F54
-and lab fixtures; a model named in the list is opened even with the system
-driver present. There is no reliable mapping from pad handles to USB
-identities, so naming a pad the system also reads can show it twice.
+Both modes exclude all Sony devices (including unrelated models), busy
+interfaces and layouts with vendor-defined fields, which PlayStation-style
+pads carry. The system reports an active driver on every HID device, a test
+radio included, so the driver alone excludes nothing. There is no reliable
+mapping from pad handles to USB identities: a third-party pad with a plain
+joystick layout that the system also reads can show up twice.
 
 ## The DualSense
 
