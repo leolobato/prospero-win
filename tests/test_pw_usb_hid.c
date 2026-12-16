@@ -271,13 +271,22 @@ static void test_set(void)
     pw_usb_set_close(&set);
     reserved = 0;
     atomic_store(&owned, 1);
-    assert(!pw_usb_hid_open_all(&set, "1208:4F54", NULL));
+    /* The system reports a driver on every HID device it has seen. A named
+     * device is the player's choice; auto keeps only known radios. */
+    assert(pw_usb_hid_open_all(&set, "1208:4F54", NULL) == 1 && set.devices[0].handle == &other &&
+           set.devices[0].driver == 1);
+    pw_usb_set_close(&set);
     assert(pw_usb_hid_open_all(&set, "auto", NULL) == 1 && set.devices[0].handle == &device);
     pw_usb_set_close(&set);
     descriptor[3] = 4;
-    assert(!pw_usb_hid_open_all(&set, "1208:4F54", NULL));
+    assert(pw_usb_hid_open_all(&set, "1208:4F54", NULL) == 1);
+    pw_usb_set_close(&set);
     assert(pw_usb_hid_open_all(&set, "auto", NULL) == 1 && set.devices[0].handle == &device);
     pw_usb_set_close(&set);
+    atomic_store(&owned, 2);
+    assert(!pw_usb_hid_open_all(&set, "1208:4F54", NULL) && !pw_usb_hid_open_all(&set, "auto", NULL));
+    atomic_store(&owned, -1);
+    assert(!pw_usb_hid_open_all(&set, "1208:4F54", NULL) && !pw_usb_hid_open_all(&set, "auto", NULL));
     atomic_store(&owned, 0);
 
     before = claims;

@@ -20,6 +20,7 @@ typedef struct PwUsbHid {
     uint64_t identity;
     unsigned timeouts, short_reads, unknown_ids, saturated, dropped, delivered;
     uint8_t application, persistent, revoked;
+    uint8_t driver; /* KernelDriverActive when claimed: 0 or 1 */
 } PwUsbHid;
 
 typedef struct PwUsbSet {
