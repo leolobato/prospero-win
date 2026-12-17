@@ -938,11 +938,21 @@ game (PE) -> DXVK d3d11/dxgi/d3d9/d3d8/d3d10core (PE, beside the game) -> winevu
   window it adds `VkSwapchainPresentScalingCreateInfoEXT` in front of
   the application's structures (patch 0456); dropping them crashed DXVK's
   swapchain in Mesa's WSI.
-- **One display.** VideoOut has one display, so one swapchain presents at a
+- **One display.** VideoOut has one display, so one swapchain is shown at a
   time. A new swapchain replaces the current one through `oldSwapchain`, or
-  takes the display from one that has never presented; a swapchain that has
-  presented keeps it while it presents, and another window's is refused
-  (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`). Once it has no flip queued and none
+  takes the display from one that has never presented. From PS5_Mesa
+  `29821c8`, a swapchain made while another presents goes over it: the
+  swapchains form a stack, the newest shown, and a covered one's presents
+  succeed but are dropped until the one over it is destroyed or stops
+  presenting. Windows are not composed. Before, another window's swapchain was
+  refused (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`) while the first presented: a
+  movie played through Media Foundation's video renderer, in a window of its
+  own drawn through wined3d on Zink, never showed (CHRONO TRIGGER), and a game
+  that renders into a small window of its own and reads it back drew garbage
+  (Knights of the Old Republic). The new swapchain still needs two of its
+  buffers free once another swapchain in the stack has presented; when a
+  retired or covered swapchain on the same framebuffers still holds them, it
+  is refused as before. Once a swapchain has no flip queued and none
   for 150 ms (PS5_Mesa `9db3f34`), the next swapchain made takes the display
   and the idle one is out of date. Unity games at their first start present
   once on a first swapchain and switch to fullscreen on a second one made a

@@ -3,7 +3,7 @@
 # Offline PE32 and PE64 WGL/Zink build. Supply the pinned source and compiler.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-MESA_COMMIT=4778ff0a643eb7eb45d43c412d4d3d776444060c
+MESA_COMMIT=542a959c7c6866197e0703f4e8b9a444a78694d8
 LLVM_MINGW_VERSION=20260922-ucrt
 LLVM_MINGW_SHA256=bb7bb7654b33d5aa8712acb837c963b2e0c56352560c76105270a3268c665c21
 work= mesa= archive= runtime_source= jobs=1

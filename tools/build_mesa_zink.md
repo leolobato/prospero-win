@@ -19,7 +19,7 @@ Download `llvm-mingw-20260922-ucrt-ubuntu-22.04-x86_64.tar.xz` from
 Its SHA-256 is
 `bb7bb7654b33d5aa8712acb837c963b2e0c56352560c76105270a3268c665c21`.
 The script checks this digest before creating the build directory and exports
-Mesa commit `4778ff0a643eb7eb45d43c412d4d3d776444060c` from the supplied clone.
+Mesa commit `542a959c7c6866197e0703f4e8b9a444a78694d8` from the supplied clone.
 The source checkout is not modified. Subsequent runs validate the exported
 source against a fresh Git archive, including archive export attributes.
 
