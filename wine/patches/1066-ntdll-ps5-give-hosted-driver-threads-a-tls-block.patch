@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Thu, 17 Dec 2026 20:30:00 +0100
+Subject: [PATCH] ntdll: Give a PS5 title's hosted driver threads a TLS block.
+
+Patch 0985 starts the threads of the drivers a game hosts (patch 0952,
+nsiproxy since patch 1003) without thread attach, and ntdll then returned
+before it allocated the thread's TLS block: ThreadLocalStoragePointer
+stayed NULL. Those threads still run in the game's process, so a hook the
+game set on an ntdll call runs on them too. Chromium (NW.js games) hooks
+NtMapViewOfSection, and its hook reads a thread_local variable through the
+TLS block: when a driver thread mapped a driver image, the game faulted
+reading address 0x8. With nsiproxy alone, which starts without waiting,
+the drivers map their images after the game has set its hook.
+
+A hosted driver thread now gets the TLS block every thread of the game
+has. It still gets no DLL_THREAD_ATTACH and no TLS callback: no module's
+code runs for it. If the block can't be made, the thread ends after it
+releases the loader lock, so the game's other threads can still load.
+---
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 0aa1041..e4ee876 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4742,6 +4742,17 @@ void loader_init( CONTEXT *context, void **entry )
+         {
+             TRACE( "hosted driver thread %04lx: no thread attach\n", GetCurrentThreadId() );
+             NtCurrentTeb()->SkipThreadAttach = 1;
++            /* It runs in the game's process, and a hook the game set on an ntdll call runs on
++             * it as well (Chromium's NtMapViewOfSection hook, when a driver maps its image),
++             * reading the game's thread-local data: give it the TLS block every thread of the
++             * game has, still without calling any module. */
++            if ((status = alloc_thread_tls()) != STATUS_SUCCESS)
++            {
++                ERR( "hosted driver thread %04lx: no TLS block, status %lx\n", GetCurrentThreadId(), status );
++                /* Not holding the loader lock: the game's other threads still need it. */
++                RtlLeaveCriticalSection( &loader_section );
++                NtTerminateThread( GetCurrentThread(), status );
++            }
+         }
+         if (NtCurrentTeb()->SkipThreadAttach)
+         {
