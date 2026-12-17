@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Thu, 17 Dec 2026 13:45:00 +0100
+Subject: [PATCH] colorcnv: Accept video samples from the EVR allocator.
+
+A movie the EVR plays through the colour converter, when no D3D-aware video
+processor takes the stream, never showed. Video samples from the EVR sample
+allocator do not implement ConvertToContiguousBuffer() (E_NOTIMPL, as on
+Windows), and the converter got its input and output buffers only that way:
+every frame failed, and the media session allocated samples in a loop while
+the movie's audio did not play either. A sample with a single buffer now
+gives that buffer.
+---
+diff --git a/dlls/colorcnv/color_converter.c b/dlls/colorcnv/color_converter.c
+index 38981e49..646b3d61 100644
+--- a/dlls/colorcnv/color_converter.c
++++ b/dlls/colorcnv/color_converter.c
+@@ -953,6 +953,21 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_
+     return S_OK;
+ }
+ 
++static HRESULT sample_get_buffer(IMFSample *sample, IMFMediaBuffer **buffer)
++{
++    DWORD count;
++    HRESULT hr;
++
++    if (SUCCEEDED(hr = IMFSample_ConvertToContiguousBuffer(sample, buffer)))
++        return hr;
++
++    /* Video samples from the EVR allocator do not implement ConvertToContiguousBuffer(). */
++    if (SUCCEEDED(IMFSample_GetBufferCount(sample, &count)) && count == 1)
++        return IMFSample_GetBufferByIndex(sample, 0, buffer);
++
++    return hr;
++}
++
+ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFSample *sample, DWORD flags)
+ {
+     struct color_convert *impl = impl_from_IMFTransform(iface);
+@@ -962,7 +977,7 @@ static HRESULT WINAPI transform_ProcessInput(IMFTransform *iface, DWORD id, IMFS
+ 
+     TRACE("converter %p, id %#lx, sample %p, flags %#lx.\n", impl, id, sample, flags);
+ 
+-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(sample, &buffer)))
++    if (FAILED(hr = sample_get_buffer(sample, &buffer)))
+         return hr;
+     if (SUCCEEDED(hr = MFCreateLegacyMediaBufferOnMFMediaBuffer(sample, buffer, 0, &dmo_buffer)))
+     {
+@@ -989,7 +1004,7 @@ static HRESULT WINAPI transform_ProcessOutput(IMFTransform *iface, DWORD flags,
+     if (count != 1)
+         return E_INVALIDARG;
+ 
+-    if (FAILED(hr = IMFSample_ConvertToContiguousBuffer(output->pSample, &buffer)))
++    if (FAILED(hr = sample_get_buffer(output->pSample, &buffer)))
+         return hr;
+     if (SUCCEEDED(hr = MFCreateLegacyMediaBufferOnMFMediaBuffer(output->pSample, buffer, 0,
+             &dmo_output.pBuffer)))
+-- 
+2.56.0

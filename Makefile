@@ -304,6 +304,7 @@ test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/classify_x86 $(BUILD)/dbt_differe
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_root_directory.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_pad_notice.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_dialog_hold.py
+	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_colorcnv_evr_samples.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_missing_program.py
 	python3 tests/test_pw_install.py
 	python3 tests/test_pw_prefix.py
