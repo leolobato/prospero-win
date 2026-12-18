@@ -357,6 +357,7 @@ tests/test_wine_pad_notice.py
 tests/test_wine_dialog_hold.py
 tests/test_wine_colorcnv_evr_samples.py
 tests/test_wine_resampler_time_base.py
+tests/test_wine_media_source_stop.py
 tests/test_wine_hosted_driver_tls.py
 wine/ps5/pw_wine_cwd.c
 wine/ps5/pw_wine_cwd.h
@@ -925,3 +926,4 @@ wine/patches/1064-ntoskrnl-ps5-wait-for-forwarded-usb-controllers.patch
 wine/patches/1065-colorcnv-accept-evr-video-samples.patch
 wine/patches/1066-ntdll-ps5-give-hosted-driver-threads-a-tls-block.patch
 wine/patches/1067-resampledmo-dont-use-avrational-as-time-base.patch
+wine/patches/1068-winegstreamer-let-a-media-source-stop-wake-waiting-sample-requests.patch

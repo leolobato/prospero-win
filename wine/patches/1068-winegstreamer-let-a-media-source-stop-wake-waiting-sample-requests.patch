@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 18 Dec 2026 18:10:00 +0100
+Subject: [PATCH] winegstreamer: Let a media source stop wake waiting sample requests.
+
+The media source runs its commands one at a time, and a sample request
+waits in wg_parser_stream_get_buffer() until its stream has a buffer. The
+streams of a file share one streaming thread, so a request can wait for a
+stream whose next data sits behind a buffer of another stream that nothing
+reads any more. A game that closed a movie in the middle of playback then
+never got MESessionClosed: the session stopped its sinks and called
+IMFMediaSource_Stop(), but the stop command stayed queued behind the
+waiting request, and MESourceStopped never came.
+
+Stop() now disables the streams once its command is queued. Disabling a
+stream also wakes a reader waiting for its next buffer, and a request
+woken that way while a stop is pending is dropped, as the requests the
+stop flushes are, without an end of stream. Starting again enables the
+selected streams and seeks, as it already did after a stop.
+---
+diff --git a/dlls/winegstreamer/media_source.c b/dlls/winegstreamer/media_source.c
+index d9bae2f..f6f6a92 100644
+--- a/dlls/winegstreamer/media_source.c
++++ b/dlls/winegstreamer/media_source.c
+@@ -171,50 +171,52 @@ struct source_async_command
+ struct media_source
+ {
+     IMFMediaSource IMFMediaSource_iface;
+     IMFGetService IMFGetService_iface;
+     IMFRateSupport IMFRateSupport_iface;
+     IMFRateControl IMFRateControl_iface;
+     IMFAsyncCallback async_commands_callback;
+     LONG ref;
+     DWORD async_commands_queue;
+     IMFMediaEventQueue *event_queue;
+     IMFByteStream *byte_stream;
+ 
+     CRITICAL_SECTION cs;
+ 
+     UINT64 file_size;
+     wg_parser_t wg_parser;
+     UINT64 duration;
+ 
+     IMFStreamDescriptor **descriptors;
+     struct media_stream **streams;
+     ULONG stream_count;
+ 
+     enum
+     {
+         SOURCE_OPENING,
+         SOURCE_STOPPED,
+         SOURCE_PAUSED,
+         SOURCE_RUNNING,
+         SOURCE_SHUTDOWN,
+     } state;
+     float rate;
+ 
+     HANDLE read_thread;
+     bool read_thread_shutdown;
++    /* Stop commands queued but not run yet. */
++    unsigned int pending_stops;
+ };
+ 
+ static inline struct media_stream *impl_from_IMFMediaStream(IMFMediaStream *iface)
+ {
+     return CONTAINING_RECORD(iface, struct media_stream, IMFMediaStream_iface);
+ }
+ 
+ static inline struct media_source *impl_from_IMFMediaSource(IMFMediaSource *iface)
+ {
+     return CONTAINING_RECORD(iface, struct media_source, IMFMediaSource_iface);
+ }
+ 
+ static inline struct media_source *impl_from_IMFGetService(IMFGetService *iface)
+ {
+     return CONTAINING_RECORD(iface, struct media_source, IMFGetService_iface);
+ }
+@@ -798,72 +800,77 @@ static bool stream_get_buffer(struct media_stream *stream, struct wg_parser_buff
+ }
+ 
+ static HRESULT wait_on_sample(struct media_stream *stream, IUnknown *token)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(stream->media_source);
+     struct wg_parser_buffer buffer;
+ 
+     TRACE("%p, %p\n", stream, token);
+ 
+-    while (stream_get_buffer(stream, &buffer))
++    /* A queued stop must not wait behind a request: a start queued before
++     * it may have enabled the streams again. */
++    while (!source->pending_stops && stream_get_buffer(stream, &buffer))
+     {
+         HRESULT hr = media_stream_send_sample(stream, &buffer, token);
+         if (hr != S_FALSE)
+             return hr;
+     }
+ 
+-    if (source->state == SOURCE_SHUTDOWN)
++    /* A queued stop disabled the streams to wake this request: it is
++     * dropped like the requests the stop flushes, without end of stream. */
++    if (source->state == SOURCE_SHUTDOWN || source->pending_stops)
+         return S_OK;
+ 
+     return media_stream_send_eos(source, stream);
+ }
+ 
+ static HRESULT WINAPI source_async_commands_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
+ {
+     struct media_source *source = impl_from_async_commands_callback_IMFAsyncCallback(iface);
+     struct source_async_command *command;
+     IUnknown *state;
+     HRESULT hr;
+ 
+     if (FAILED(hr = IMFAsyncResult_GetState(result, &state)))
+         return hr;
+ 
+     EnterCriticalSection(&source->cs);
+ 
+     command = impl_from_async_command_IUnknown(state);
+     switch (command->op)
+     {
+         case SOURCE_ASYNC_START:
+         {
+             IMFPresentationDescriptor *descriptor = command->u.start.descriptor;
+             GUID format = command->u.start.format;
+             PROPVARIANT position = command->u.start.position;
+ 
+             if (FAILED(hr = media_source_start(source, descriptor, &format, &position)))
+                 WARN("Failed to start source %p, hr %#lx\n", source, hr);
+             break;
+         }
+         case SOURCE_ASYNC_PAUSE:
+             if (FAILED(hr = media_source_pause(source)))
+                 WARN("Failed to pause source %p, hr %#lx\n", source, hr);
+             break;
+         case SOURCE_ASYNC_STOP:
++            source->pending_stops--;
+             if (FAILED(hr = media_source_stop(source)))
+                 WARN("Failed to stop source %p, hr %#lx\n", source, hr);
+             break;
+         case SOURCE_ASYNC_REQUEST_SAMPLE:
+             if (source->state == SOURCE_PAUSED)
+                 enqueue_token(command->u.request_sample.stream, command->u.request_sample.token);
+             else if (source->state == SOURCE_RUNNING)
+             {
+                 if (FAILED(hr = wait_on_sample(command->u.request_sample.stream, command->u.request_sample.token)))
+                     WARN("Failed to request sample, hr %#lx\n", hr);
+             }
+             break;
+     }
+ 
+     LeaveCriticalSection(&source->cs);
+ 
+     IUnknown_Release(state);
+ 
+     return S_OK;
+ }
+@@ -1512,33 +1519,46 @@ static HRESULT WINAPI media_source_Start(IMFMediaSource *iface, IMFPresentationD
+ }
+ 
+ static HRESULT WINAPI media_source_Stop(IMFMediaSource *iface)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(iface);
+     IUnknown *op;
+     HRESULT hr;
+ 
+     TRACE("%p.\n", iface);
+ 
+     EnterCriticalSection(&source->cs);
+ 
+     if (source->state == SOURCE_SHUTDOWN)
+         hr = MF_E_SHUTDOWN;
+     else if (SUCCEEDED(hr = source_create_async_op(SOURCE_ASYNC_STOP, &op)))
+     {
+-        hr = MFPutWorkItem(source->async_commands_queue, &source->async_commands_callback, op);
++        if (SUCCEEDED(hr = MFPutWorkItem(source->async_commands_queue, &source->async_commands_callback, op)))
++        {
++            unsigned int i;
++
++            /* Commands run one at a time, and a sample request waits until
++             * its stream has a buffer. The streams share one streaming
++             * thread, so a request can wait forever for a stream whose data
++             * sits behind a buffer of another stream that nothing will read
++             * any more, and the stop would never run. Disable the streams
++             * now to wake such a request; starting again enables them. */
++            source->pending_stops++;
++            for (i = 0; i < source->stream_count; i++)
++                wg_parser_stream_disable(source->streams[i]->wg_stream);
++        }
+         IUnknown_Release(op);
+     }
+ 
+     LeaveCriticalSection(&source->cs);
+ 
+     return hr;
+ }
+ 
+ static HRESULT WINAPI media_source_Pause(IMFMediaSource *iface)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(iface);
+     IUnknown *op;
+     HRESULT hr;
+ 
+     TRACE("%p.\n", iface);
+ 
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index c1e61f0..2af8e98 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -298,32 +298,34 @@ static NTSTATUS wg_parser_stream_enable(void *args)
+     }
+ 
+     push_event(stream->my_sink, gst_event_new_reconfigure());
+     return S_OK;
+ }
+ 
+ static NTSTATUS wg_parser_stream_disable(void *args)
+ {
+     struct wg_parser_stream *stream = get_stream(*(wg_parser_stream_t *)args);
+     struct wg_parser *parser = stream->parser;
+ 
+     pthread_mutex_lock(&parser->mutex);
+     stream->enabled = false;
+     gst_caps_replace(&stream->desired_caps, NULL);
+     pthread_mutex_unlock(&parser->mutex);
+     pthread_cond_signal(&stream->event_empty_cond);
++    /* Wake a reader waiting for this stream's next buffer. */
++    pthread_cond_signal(&stream->event_cond);
+     return S_OK;
+ }
+ 
+ static GstBuffer *wait_parser_stream_buffer(struct wg_parser *parser, struct wg_parser_stream *stream)
+ {
+     GstBuffer *buffer = NULL;
+ 
+     /* Note that we can both have a buffer and stream->eos, in which case we
+      * must return the buffer. */
+ 
+     while (stream->enabled && !(buffer = stream->buffer) && !stream->eos)
+         pthread_cond_wait(&stream->event_cond, &parser->mutex);
+ 
+     return buffer;
+ }
+ 
