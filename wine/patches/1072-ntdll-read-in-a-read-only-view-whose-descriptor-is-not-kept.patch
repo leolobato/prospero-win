@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 19 Dec 2026 19:30:00 +0100
+Subject: [PATCH] ntdll: Read in a read-only view whose descriptor is not kept.
+
+map_file_into_view() maps a view from its file only when the file is not
+on removable media, which the caller says for a descriptor it must close,
+or when the view needs write access. It tested write access with
+MAP_SHARED, but a read-only view is MAP_SHARED too when not on Linux, so
+a read-only view of a file whose descriptor the client may not keep was
+still mapped from the file, and the mapping outlived the descriptor.
+
+On PS5 that is every view of a read-only data section since patch 1069:
+the server parks the section's descriptor while its views live. Path of
+Exile 2 maps 231 bundle files read-only (668 MiB of views); with them
+mapped from files whose descriptors were then closed, the console's
+kernel stopped answering within about three minutes: the title froze,
+and other processes' file and process requests hung until a restart.
+
+Write access is now tested with VPROT_WRITE. Such a read-only view is
+read in when it is mapped, as a copy-on-write view already was. On Linux
+nothing changes: a read-only view is MAP_PRIVATE there and was read in
+already. A view read in costs its size in memory, so a game that maps
+gigabytes of archives, as Path of Exile 2 does, can run out of it. It
+does not see later writes to the file, which a read-only MAP_PRIVATE
+view on Linux is not guaranteed to see either.
+---
+ dlls/ntdll/unix/virtual.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1290727..bbdd21a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3266,8 +3266,9 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+     else host_size = ROUND_SIZE( 0, map_size, host_page_mask );
+ 
+     /* only try mmap if media is not removable (or if we require write access),
+-       and if alignment is correct */
+-    if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
++       and if alignment is correct; write access, not MAP_SHARED: a read-only mapping
++       is shared too when not on Linux */
++    if ((!removable || (vprot & VPROT_WRITE)) && host_addr == map_addr && host_size == map_size)
+     {
+         if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
+             return STATUS_SUCCESS;
+-- 
+2.43.0
+

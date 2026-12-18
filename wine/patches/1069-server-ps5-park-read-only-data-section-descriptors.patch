@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 19 Dec 2026 01:00:00 +0100
+Subject: [PATCH] server: Park the descriptors of read-only data sections on
+ PS5.
+
+Patch 0993 parks files to keep a PS5 title under its limit of about 249
+open files, but a file-backed section holds a dup() of its file's
+descriptor (dup_fd_object), and every view of the section keeps the
+section's fd. That dup shares the open file, so the file keeps its slot
+after its own handle's descriptor is parked, or after the handle and the
+section are closed while a view remains. Path of Exile 2 maps its bundle
+files and keeps their views: 236 of the server's 285 descriptors were
+such sections when its opens failed with EMFILE (patch 1002's log, where
+they showed as other=236 with section=0), and the game closed.
+
+- A read-only data section's fd is tracked like a file: it joins the
+  live files, is parked past the budget and opened again, read-only, by
+  its name when a new view or another request needs its descriptor. A
+  view already mapped keeps its pages: the client mapped them, or read
+  them in, when it was created.
+- It is never handed to the client to cache: each descriptor the client
+  asks for is a loan (patch 1021), given back once the view is mapped,
+  so the client holds no copy that would keep the file open. The client
+  treats a descriptor it must close as one on removable media, so a
+  copy-on-write view of such a section is read in when it is mapped
+  instead of being mapped from the file, as one already was whenever its
+  file had been handed out uncached. A read-only view is read in as
+  well since patch 1072: mapped from the file, it would outlive the
+  parked descriptor, which stops a PS5's kernel from answering.
+- A parked section follows a rename of its file, but not a rename of a
+  directory above it, as a parked file doesn't (0993): a new view of it
+  then fails. Views already mapped keep working.
+- Image sections keep patch 0870's release, and writable sections keep
+  their descriptor.
+- Patch 1002's log tested a section by its user, which is NULL for a
+  file section, so sections were counted as other. It now counts them by
+  the mapping access bits: section (read-only data, not parked),
+  image and mapped_write.
+
+tests/test_wine_file_handles.py also maps 600 files read-only and keeps
+their views, a third with their file and section handles open, a third
+with only the section and a third with only the view, reads every view
+again after the others pushed them out, and maps a second view of each
+kept section.
+---
+ server/fd.c      | 39 +++++++++++++++++++++++++++++++++++----
+ server/file.h    |  1 +
+ server/mapping.c |  6 +++++-
+ 3 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index ec2148b..4b58603 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -2203,7 +2203,8 @@ static void ps5_trim_live_files( unsigned int limit, struct fd *keep, int force
+ static void ps5_log_file_slots( const char *name )
+ {
+     static unsigned int failures;
+-    unsigned int pinned = 0, live = 0, section = 0, writable = 0, busy = 0, other = 0, open_fds = 0;
++    unsigned int pinned = 0, live = 0, section = 0, image = 0, mapped_write = 0, writable = 0, busy = 0;
++    unsigned int other = 0, open_fds = 0;
+     unsigned int parked = 0, inodes = 0, kept = 0, i, j;
+     struct device *device;
+     struct inode *inode;
+@@ -2232,7 +2233,9 @@ static void ps5_log_file_slots( const char *name )
+                         open_fds++;
+                         if (fd->ps5_pinned) pinned++;
+                         else if (fd->ps5_live) live++;
+-                        else if (fd->user && fd->user->ops->type == &mapping_type) section++;
++                        else if (fd->access & FILE_MAPPING_IMAGE) image++;
++                        else if (fd->access & FILE_MAPPING_WRITE) mapped_write++;
++                        else if (fd->access & FILE_MAPPING_ACCESS) section++;
+                         else if (fd->access & (FILE_WRITE_DATA | FILE_APPEND_DATA)) writable++;
+                         else if (fd->completion || !list_empty( &fd->locks ) || async_queued( &fd->read_q ) ||
+                                  async_queued( &fd->write_q ) || async_queued( &fd->wait_q ) ||
+@@ -2253,8 +2256,8 @@ static void ps5_log_file_slots( const char *name )
+         }
+     }
+     fprintf( stderr, "wineserver: EMFILE #%u opening %s: inodes=%u fds=%u pinned=%u live=%u parked=%u section=%u "
+-             "write=%u busy=%u other=%u closed=%u directories=%u (limits: cached=%u live=%u)\n",
+-             failures, name, inodes, open_fds, pinned, live, parked, section, writable, busy, other, kept,
++             "image=%u mapped_write=%u write=%u busy=%u other=%u closed=%u directories=%u (limits: cached=%u live=%u)\n",
++             failures, name, inodes, open_fds, pinned, live, parked, section, image, mapped_write, writable, busy, other, kept,
+              ps5_directory_fds, ps5_cached_files_limit(), ps5_live_files_limit() );
+ done:
+     errno = saved;
+@@ -2284,6 +2287,29 @@ static void ps5_track_file( struct fd *fd, int flags )
+     ps5_trim_live_files( limit, fd, 0 );
+ }
+ 
++/* A file-backed data section holds a dup() of its file's descriptor, and
++ * every view of it keeps the section's fd: that dup keeps the open file, and
++ * one of the title's slots, after the file's own handle is parked or closed.
++ * A game that maps a few hundred archives (Path of Exile 2's bundles) ran
++ * out of them. A read-only data section's fd is parked like a file: a view
++ * already mapped keeps its pages, and a new one asks for the descriptor,
++ * which opens the file again by its name. It is never handed to the client
++ * to cache, only lent for each call. Image sections are released by
++ * ps5_release_image_view_fd, and writable ones keep their descriptor. */
++void ps5_track_section_fd( struct fd *fd )
++{
++    unsigned int limit = ps5_live_files_limit();
++
++    if (!limit || fd->ps5_file || fd->unix_fd == -1 || !fd->inode || !fd->closed || !fd->unix_name ||
++        fd->closed->disp_flags || fd->access != FILE_MAPPING_ACCESS)
++        return;
++    fd->cacheable = 0;
++    fd->ps5_file = 1;
++    fd->ps5_park_flags = O_RDONLY;
++    ps5_add_live_file( fd );
++    ps5_trim_live_files( limit, fd, 0 );
++}
++
+ /* the first files a client asks for are its to cache, the others it gets
+  * for one call at a time; called once the fd has its unix_fd */
+ static void ps5_set_file_cacheable( struct fd *fd )
+@@ -2389,6 +2415,11 @@ static int ps5_reopen_directory( struct fd *fd )
+ #else
+ #define PS5_UNPARK_OR_RETURN(fd) do { } while (0)
+ #endif
++#ifndef PS5_PARK_FILES
++void ps5_track_section_fd( struct fd *fd )
++{
++}
++#endif
+ 
+ /* duplicate an fd object for a different user */
+ struct fd *dup_fd_object( struct fd *orig, unsigned int access, unsigned int sharing, unsigned int options )
+diff --git a/server/file.h b/server/file.h
+index 910121d..a748ab3 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -92,6 +92,7 @@ extern struct fd *get_fd_object_for_mapping( struct fd *fd, unsigned int access,
+ extern int ps5_image_view_fd_release_enabled(void);
+ extern int ps5_release_image_view_fd( struct fd *fd, unsigned int view_refs );
+ extern int ps5_is_image_view_fd_released( struct fd *fd );
++extern void ps5_track_section_fd( struct fd *fd );
+ extern void *get_fd_user( struct fd *fd );
+ extern void set_fd_user( struct fd *fd, const struct fd_ops *ops, struct object *user );
+ extern unsigned int get_fd_options( struct fd *fd );
+diff --git a/server/mapping.c b/server/mapping.c
+index c0d815b..da1819e 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1164,7 +1164,11 @@ static bool mapping_init( struct object *obj, const void *init_data )
+         if (!(mapping->fd = get_fd_object_for_mapping( data->fd, mapping_access, sharing )))
+         {
+             mapping->fd = dup_fd_object( data->fd, mapping_access, sharing, FILE_SYNCHRONOUS_IO_NONALERT );
+-            if (mapping->fd) set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
++            if (mapping->fd)
++            {
++                set_fd_user( mapping->fd, &mapping_fd_ops, NULL );
++                ps5_track_section_fd( mapping->fd );
++            }
+         }
+         if (!mapping->fd) return false;
+ 
+-- 
+2.43.0
+

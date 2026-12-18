@@ -13,7 +13,14 @@
  * read the file afterwards. Then 600 more files are opened for overlapped
  * I/O and bound to one completion port, as Euro Truck Simulator 2 opens
  * its mod archives, and each is read through the port twice (patch 1009:
- * a file with a completion port was never parked). */
+ * a file with a completion port was never parked). Last, 600 files are
+ * mapped read-only and their views kept, as Path of Exile 2 maps its
+ * bundles: a third keep their file and section handles, a third only the
+ * section and a third only the view.
+ * Each section holds a duplicate of its file's descriptor, which kept the
+ * open file after the file's own descriptor was parked (patch 1069). Every
+ * view must still read its file, and a second view of each kept section,
+ * mapped once the others have pushed it out, must read it too. */
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
@@ -27,10 +34,14 @@ NTSTATUS NTAPI NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, FILE
 #define SIZE  4096
 #define PORTED 600
 #define PORTED_BASE (COUNT + 3)
+#define MAPPED 600
+#define MAPPED_BASE (PORTED_BASE + PORTED)
 
 static HANDLE files[COUNT];
 static HANDLE readers[READERS];
 static HANDLE ported[PORTED];
+static HANDLE mapped_files[MAPPED], sections[MAPPED];
+static const BYTE *views[MAPPED];
 static WCHAR top[MAX_PATH];
 
 static BYTE expected(int file, int offset)
@@ -117,6 +128,16 @@ static BOOL read_port_check(HANDLE handle, HANDLE port, int file, int offset, in
     if (got != &ov || key != (ULONG_PTR)file || done != (DWORD)count) return FALSE;
     for (i = 0; i < count; i++)
         if (data[i] != expected(file, offset + i)) return FALSE;
+    return TRUE;
+}
+
+/* check count bytes of a view against the file's pattern at offset */
+static BOOL view_check(const BYTE *view, int file, int offset, int count)
+{
+    int i;
+
+    for (i = 0; i < count; i++)
+        if (view[offset + i] != expected(file, offset + i)) return FALSE;
     return TRUE;
 }
 
@@ -237,6 +258,51 @@ int main(void)
     }
     CloseHandle(port);
 
+    /* files mapped read-only with their views kept: a third keep their file
+     * and section handles, a third only the section, a third only the view */
+    for (i = 0; i < MAPPED; i++)
+    {
+        swprintf(name, 64, L"m%d.bin", i);
+        if (!write_file(name, MAPPED_BASE + i)) return fail("create-mapped", i);
+        if ((mapped_files[i] = open_read(name)) == INVALID_HANDLE_VALUE) return fail("open-mapped", i);
+        if (!(sections[i] = CreateFileMappingW(mapped_files[i], NULL, PAGE_READONLY, 0, 0, NULL)))
+            return fail("section", i);
+        if (!(views[i] = MapViewOfFile(sections[i], FILE_MAP_READ, 0, 0, 0))) return fail("view", i);
+        if (!view_check(views[i], MAPPED_BASE + i, 100, 8)) return fail("read-view", i);
+        if (i % 3)
+        {
+            CloseHandle(mapped_files[i]);
+            mapped_files[i] = NULL;
+        }
+        if (i % 3 == 2)
+        {
+            CloseHandle(sections[i]);
+            sections[i] = NULL;
+        }
+    }
+    if (!touch_all()) return fail("touch", 6);
+    for (i = MAPPED - 1; i >= 0; i--)
+    {
+        const BYTE *again;
+
+        if (!view_check(views[i], MAPPED_BASE + i, 3000, 8)) return fail("read-view-again", i);
+        if (!sections[i]) continue;
+        if (!(again = MapViewOfFile(sections[i], FILE_MAP_READ, 0, 0, 0))) return fail("view-again", i);
+        if (!view_check(again, MAPPED_BASE + i, 2000, 8)) return fail("read-second-view", i);
+        UnmapViewOfFile(again);
+        if (mapped_files[i] && !read_check(mapped_files[i], MAPPED_BASE + i, -1, 0, 8))
+            return fail("read-mapped-file", i);
+    }
+    for (i = 0; i < MAPPED; i++)
+    {
+        UnmapViewOfFile(views[i]);
+        if (sections[i]) CloseHandle(sections[i]);
+        if (mapped_files[i]) CloseHandle(mapped_files[i]);
+        swprintf(name, 64, L"m%d.bin", i);
+        path_of(path, name);
+        DeleteFileW(path);
+    }
+
     CloseHandle(moved);
     CloseHandle(deleted);
     for (i = 0; i < COUNT; i++) CloseHandle(files[i]);
@@ -248,6 +314,6 @@ int main(void)
     }
     DeleteFileW(renamed);
     RemoveDirectoryW(top);
-    printf("file-handles verdict=pass files=%d ported=%d\n", COUNT, PORTED);
+    printf("file-handles verdict=pass files=%d ported=%d mapped=%d\n", COUNT, PORTED, MAPPED);
     return 0;
 }
