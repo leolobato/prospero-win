@@ -359,10 +359,37 @@ def check_prx_foundation_gate() -> None:
         assert gate(base).startswith('skipped: no built ps5-native-tool')
 
 
+# Patched dlls/ directories the PE staging does not rebuild, and why. A new
+# one fails check_patched_dlls_staged: add its module to PE_MODULES, or, if
+# the patch changes only its Unix side, say so here. A kit swaps in only the
+# staged PE modules, so a module missing from PE_MODULES ships unpatched.
+NOT_PE_STAGED = {
+    'crypt32': 'Unix side only (unixlib.c), built as crypt32.so',
+    'nsiproxy.sys': 'Unix side only (ndis.c), built as nsiproxy.so',
+    'secur32': 'Unix side only (schannel_gnutls.c)',
+    'winspool.drv': 'a header of the Unix calls (wspool.h)',
+    'winegstreamer': 'staged when the media backend is built',
+    'ws2_32': 'PE side ships from the full release build (patches 0760, 0780)',
+}
+
+
+def check_patched_dlls_staged() -> None:
+    text = SCRIPT.read_text()
+    staged = set(' '.join(re.findall(r'^PE_MODULES="([^"\n]+)"', text, re.M)).replace('$PE_MODULES', '').split())
+    staged |= set(re.search(r'modules="\$modules ([^"]+)"', text).group(1).split())
+    patched = set()
+    for patch in (ROOT / 'wine/patches').glob('*.patch'):
+        patched |= set(re.findall(r'^\+\+\+ b/dlls/([^/]+)/', patch.read_text(errors='replace'), re.M))
+    missing = sorted(patched - staged - set(NOT_PE_STAGED))
+    assert not missing, f'patched modules not in PE_MODULES: {missing}'
+    assert {'colorcnv', 'resampledmo'} <= staged, staged
+
+
 def main() -> int:
     check_memory_status()
     check_vk_runtime_staging()
     check_patched_pe_staging()
+    check_patched_dlls_staged()
     check_input_key()
     check_protocol_step()
     check_input_key_publication()
