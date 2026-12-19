@@ -28,6 +28,8 @@ import tempfile
 from test_wine_pad_notice import function, patched_ps5drv
 
 FIX = "1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch"
+# Later patches of ps5drv.c written on top of 1057's, which apply only with it
+ON_FIX = {"1070-win32u-ps5-activate-a-window-shown-while-none-has-the-foreground.patch"}
 
 
 def driver_code(source):
@@ -287,7 +289,7 @@ def build_and_run(folder, name, code):
 
 def main():
     source = patched_ps5drv()
-    control = patched_ps5drv(skip={FIX})
+    control = patched_ps5drv(skip={FIX} | ON_FIX)
     assert "void ps5drv_vulkan_hold( HWND hwnd )" not in control, "the control build already holds presents"
     with tempfile.TemporaryDirectory() as directory:
         build_and_run(Path(directory), "hold", driver_code(source))

@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 19 Dec 2026 10:00:00 +0100
+Subject: [PATCH] win32u: Activate a PS5 window shown while no window has the
+ foreground.
+
+A Direct3D 9 game froze after it changed the display mode. It hid its
+window before the device reset, which left no foreground window, and
+the device showed the window again with SWP_NOACTIVATE. No window
+manager activates windows here, so the window stayed inactive: the game
+waited to be activated and stopped drawing.
+
+The driver already gives the foreground to the newest shown window when
+none has it, but only from ProcessEvents, which win32u calls for the
+title's keyboard and mouse input: a game played with a controller never
+got there. A top-level window that is shown while no window has the
+foreground now posts itself a driver message, and the same rule runs
+when the window's thread reads it, not inside the SetWindowPos that
+showed it.
+
+The newest shown window is now the one shown last (a window hidden and
+shown again was kept at its old place in the list), and it is one that
+can be activated: not minimized, disabled or WS_EX_NOACTIVATE.
+---
+diff --git a/dlls/win32u/ps5drv.c b/dlls/win32u/ps5drv.c
+index aeb412b..099f704 100644
+--- a/dlls/win32u/ps5drv.c
++++ b/dlls/win32u/ps5drv.c
+@@ -80,6 +80,8 @@ enum { PS5_CURSOR_KEEP = 8 };
+ enum { PS5_HOLD_POLL_US = 20000 };
+ /* The dialog box class, #32770 (WC_DIALOG) */
+ #define DIALOG_CLASS_ATOM 32770
++/* Posted to a top-level window just shown while no window has the foreground */
++#define WM_PS5_ACTIVATE_NEWEST WM_WINE_FIRST_DRIVER_MSG
+ 
+ struct ps5_window
+ {
+@@ -89,6 +91,8 @@ struct ps5_window
+     BOOL dialog;            /* a dialog box (#32770): a message box, a dialog's window */
+     BOOL released;          /* a dialog whose thread stopped reading messages while
+                              * presents waited for it: they no longer wait for it */
++    BOOL activatable;       /* shown, not minimized, disabled or WS_EX_NOACTIVATE */
++    UINT shown_order;       /* show_count when it was last shown */
+ };
+ 
+ static int (*present_frame)( const void *bgra, UINT width, UINT height, UINT stride );
+@@ -114,6 +118,8 @@ static UINT window_count;
+ static POINT cursor;
+ /* Changes whenever a top-level window is shown, hidden, moved, restacked or destroyed */
+ static UINT layout_generation;
++/* Counts the top-level windows shown, to know which one was shown last */
++static UINT show_count;
+ /* The cursor image, straight-alpha ARGB, NULL when hidden; frame is the
+  * screen with the cursor drawn over it, what the title is given. */
+ static UINT32 *cursor_image, *frame;
+@@ -529,6 +535,30 @@ static HWND covering_dialog( HWND top, HWND foreground, const HWND *order )
+     return 0;
+ }
+ 
++static HWND last_shown_window(void);
++
++/* No window manager activates windows here: when no window has the foreground,
++ * the most recently shown one gets it, so keyboard input has somewhere to go
++ * and a program that stops drawing while inactive goes on. */
++static HWND activate_newest_window(void)
++{
++    HWND hwnd = NtUserGetForegroundWindow();
++
++    if (!hwnd && (hwnd = last_shown_window())) NtUserSetForegroundWindow( hwnd );
++    return hwnd;
++}
++
++static LRESULT ps5_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
++{
++    if (msg == WM_PS5_ACTIVATE_NEWEST)
++    {
++        activate_newest_window();
++        return 0;
++    }
++    FIXME( "got window msg %x hwnd %p wp %lx lp %lx\n", msg, hwnd, (long)wparam, (long)lparam );
++    return 0;
++}
++
+ static void ps5_ActivateWindow( HWND hwnd, HWND previous )
+ {
+     tell_dialog( hwnd );
+@@ -547,7 +577,9 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+     BOOL shown = (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_VISIBLE) &&
+                  NtUserGetAncestor( hwnd, GA_PARENT ) == get_desktop_window();
+     BOOL dialog = shown && get_class_long( hwnd, GCW_ATOM, FALSE ) == DIALOG_CLASS_ATOM;
+-    BOOL repaint = FALSE;
++    BOOL activatable = shown && !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & (WS_MINIMIZE | WS_DISABLED)) &&
++                       !(NtUserGetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE);
++    BOOL repaint = FALSE, appeared = FALSE;
+     HWND uncovered[PS5_MAX_WINDOWS];
+     UINT uncovered_count = 0, i;
+     RECT visible;
+@@ -573,6 +605,8 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+         /* a window just shown may have painted before it had this surface, and
+          * one moved has only its old place on the screen */
+         repaint = shown && (!window->shown || moved);
++        appeared = shown && !window->shown;
++        if (appeared) window->shown_order = ++show_count;
+         if (window->shown && (!shown || moved))
+         {
+             RECT touched = window->visible;
+@@ -591,10 +625,22 @@ static void ps5_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint,
+         window->visible = visible;
+         window->shown = shown;
+         window->dialog = dialog;
++        window->activatable = activatable;
+     }
+     pthread_mutex_unlock( &screen_lock );
+     if (repaint) repaint_window( hwnd );
+     for (i = 0; i < uncovered_count; i++) repaint_window( uncovered[i] );
++    /* A window shown without activation (SWP_NOACTIVATE, as a Direct3D device
++     * shows its window again after a display mode change) while no window has
++     * the foreground would stay inactive: input never reaches it, and a game
++     * that waits to be activated stops drawing. Activation, which sends the
++     * window activation messages, is left to the window's message queue
++     * rather than done in this call. */
++    if (appeared && activatable && next_input && !NtUserGetForegroundWindow())
++    {
++        TRACE( "%p shown with no foreground window\n", hwnd );
++        NtUserPostMessage( hwnd, WM_PS5_ACTIVATE_NEWEST, 0, 0 );
++    }
+     tell_dialog( NtUserGetForegroundWindow() );
+ }
+ 
+@@ -653,15 +699,19 @@ static void ps5_SetDesktopWindow( HWND hwnd )
+ /***********************************************************************
+  *           input
+  */
+-/* the most recently shown top-level window, or 0 */
++/* the most recently shown top-level window that can be activated, or 0 */
+ static HWND last_shown_window(void)
+ {
+     HWND hwnd = 0;
+-    UINT i;
++    UINT i, order = 0;
+ 
+     pthread_mutex_lock( &screen_lock );
+-    for (i = window_count; i > 0; i--)
+-        if (windows[i - 1].shown) { hwnd = windows[i - 1].hwnd; break; }
++    for (i = 0; i < window_count; i++)
++        if (windows[i].shown && windows[i].activatable && (!hwnd || (int)(windows[i].shown_order - order) > 0))
++        {
++            hwnd = windows[i].hwnd;
++            order = windows[i].shown_order;
++        }
+     pthread_mutex_unlock( &screen_lock );
+     return hwnd;
+ }
+@@ -814,12 +864,7 @@ static BOOL ps5_ProcessEvents( DWORD mask )
+     BOOL polled = FALSE;
+ 
+     if (!next_input) return FALSE;
+-    if (!hwnd && (hwnd = last_shown_window()))
+-    {
+-        /* no window manager activates windows here: the newest one gets
+-         * the foreground, so keyboard input has somewhere to go */
+-        NtUserSetForegroundWindow( hwnd );
+-    }
++    if (!hwnd) hwnd = activate_newest_window();
+     tell_dialog( hwnd );
+     if (input_fd)
+     {
+@@ -1240,6 +1285,7 @@ static const struct user_driver_funcs ps5_user_driver =
+     .pCreateWindowSurface = ps5_CreateWindowSurface,
+     .pActivateWindow = ps5_ActivateWindow,
+     .pWindowPosChanged = ps5_WindowPosChanged,
++    .pWindowMessage = ps5_WindowMessage,
+     .pDestroyWindow = ps5_DestroyWindow,
+     .pProcessEvents = ps5_ProcessEvents,
+     .pGetCursorPos = ps5_GetCursorPos,
+-- 
+2.47.0
+
