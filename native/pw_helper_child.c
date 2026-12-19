@@ -264,13 +264,23 @@ __attribute__((visibility("default"))) void _start(void *parameters, void *teard
          * messages are redirected at the stdio level and through its sink. */
         /* Emptied once, then every writer appends: a stream opened for "w" writes from its own offset 0, over the
          * lines written before it. */
-        const int emptied = open(mailbox->log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        /* 0666 whatever the umask, like the title's session report: the player reads and deletes it over FTP,
+         * and root has no permission bypass on /data. */
+        /* Never through a link: a log that isn't the helper's own regular file
+         * is not written at all. */
+        const int emptied = open(mailbox->log_path, O_WRONLY | O_CREAT | O_NOFOLLOW, 0666);
+        struct stat info;
+        const int own = emptied >= 0 && fstat(emptied, &info) == 0 && S_ISREG(info.st_mode) &&
+                        info.st_nlink == 1 && info.st_uid == geteuid() && ftruncate(emptied, 0) == 0;
+        if (own) (void)fchmod(emptied, 0666);
         if (emptied >= 0) close(emptied);
-        FILE *err = freopen(mailbox->log_path, "a", stderr);
-        FILE *out = freopen(mailbox->log_path, "a", stdout);
-        if (err) setvbuf(err, NULL, _IONBF, 0);
-        if (out) setvbuf(out, NULL, _IONBF, 0);
-        log_fd = open(mailbox->log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (own) {
+            FILE *err = freopen(mailbox->log_path, "a", stderr);
+            FILE *out = freopen(mailbox->log_path, "a", stdout);
+            if (err) setvbuf(err, NULL, _IONBF, 0);
+            if (out) setvbuf(out, NULL, _IONBF, 0);
+            log_fd = open(mailbox->log_path, O_WRONLY | O_APPEND | O_NOFOLLOW);
+        }
     }
     say_number("helper pid", getpid());
     say_number("uid", (long)getuid());

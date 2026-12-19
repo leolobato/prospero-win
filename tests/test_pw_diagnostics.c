@@ -40,6 +40,14 @@ static void *writer(void *arg)
 
 static char data[1 << 16];
 
+static unsigned mode_of(const char *root, const char *name)
+{
+    char path[512]; struct stat info;
+    snprintf(path, sizeof(path), "%s/%s", root, name);
+    assert(lstat(path, &info) == 0);
+    return (unsigned)(info.st_mode & 07777);
+}
+
 /* The session's chunk (part 0) or its previous chunk (part 1), as text. */
 static int read_chunk(const char *root, unsigned part)
 {
@@ -83,6 +91,12 @@ int main(void)
 {
     char root[] = "/tmp/pw-diagnostics-XXXXXX", path[512], status[80];
     assert(mkdtemp(root));
+    /* The title opens the report before Wine starts and sets umask 077 after it; the writer's rotations run under
+     * that mask. A logs folder and report an older title shell made owner-only are already there. */
+    umask(077);
+    snprintf(path, sizeof(path), "%s/logs", root); assert(mkdir(path, 0700) == 0);
+    snprintf(path, sizeof(path), "%s/logs/session-0.log", root);
+    { FILE *old = fopen(path, "w"); assert(old); fclose(old); assert(chmod(path, 0600) == 0); }
     pw_diagnostics_test_retry_interval(20000000ull);
     online = 1;
     /* When the writer thread cannot start, close still saves and sends the
@@ -93,6 +107,9 @@ int main(void)
     pw_diagnostics_log("no-writer-record-2");
     pw_diagnostics_close("no-writer");
     assert(closed == 1 && sent == 3 && !strcmp(last_sent, "PW_WINE64 session_end reason=no-writer"));
+    /* Open for the player over FTP: the logs folder 0777, the report and the counter 0666. */
+    assert(mode_of(root, "logs") == 0777 && mode_of(root, "logs/session-0.log") == 0666 &&
+           mode_of(root, "logs/next.txt") == 0666);
     assert(read_chunk(root, 0) && strstr(data, "no-writer-record\n") && strstr(data, "no-writer-record-2\n") && strstr(data, "session_end reason=no-writer"));
     pw_diagnostics_test_refuse_writer(0);
     online = 1; closed = 0; sent = 0;
@@ -150,6 +167,7 @@ int main(void)
     pw_diagnostics_test_settle();
     snprintf(path, sizeof(path), "%s/logs/session-0.previous.log", root);
     struct stat st; assert(stat(path, &st) == 0 && st.st_size <= PW_DIAGNOSTICS_CHUNK);
+    assert(mode_of(root, "logs/session-0.previous.log") == 0666 && mode_of(root, "logs/session-0.log") == 0666);
     snprintf(path, sizeof(path), "%s/logs/session-0.log", root);
     assert(stat(path, &st) == 0 && st.st_size <= PW_DIAGNOSTICS_CHUNK);
     /* Every chunk starts with the identity line, records stay whole across
@@ -219,6 +237,29 @@ int main(void)
     }
     assert(read_chunk(root, 0) && strstr(data, "build=next-build") && !strstr(data, "profile=pinball"));
     snprintf(path, sizeof(path), "%s/logs/session-0.previous.log", root); assert(access(path, F_OK) != 0);
+    {
+        /* A library folder the writer makes is open too. */
+        char fresh[600];
+        snprintf(fresh, sizeof(fresh), "%s/fresh", root);
+        assert(pw_diagnostics_open(fresh, "build", "game", 0) == 0);
+        pw_diagnostics_close("fresh");
+        assert(mode_of(root, "fresh") == 0777 && mode_of(fresh, "logs") == 0777 && mode_of(fresh, "logs/session-0.log") == 0666);
+        snprintf(path, sizeof(path), "%s/logs/session-0.log", fresh); unlink(path);
+        snprintf(path, sizeof(path), "%s/logs/next.txt", fresh); unlink(path);
+        snprintf(path, sizeof(path), "%s/logs", fresh); rmdir(path); rmdir(fresh);
+    }
+    {
+        /* Reports never go through a link: a linked logs folder is refused, and the file it points at is untouched. */
+        char linked[600], target[600], aside[600];
+        snprintf(linked, sizeof(linked), "%s/linked", root); assert(mkdir(linked, 0700) == 0);
+        snprintf(target, sizeof(target), "%s/elsewhere", root); assert(mkdir(target, 0700) == 0);
+        snprintf(path, sizeof(path), "%s/logs", linked); assert(symlink(target, path) == 0);
+        assert(pw_diagnostics_open(linked, "build", "game", 0) == -1);
+        pw_diagnostics_close("linked");
+        snprintf(aside, sizeof(aside), "%s/next.txt", target); assert(access(aside, F_OK) != 0);
+        assert(mode_of(root, "elsewhere") == 0700);
+        unlink(path); rmdir(linked); rmdir(target);
+    }
     assert(pw_diagnostics_open("/dev/null", "build", "game", 0) == -1);
     pw_diagnostics_status(status, sizeof(status)); assert(strstr(status, "UNAVAILABLE"));
     /* Without a file, records still reach the network through the writer. */

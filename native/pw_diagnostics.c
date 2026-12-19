@@ -85,13 +85,49 @@ static void disk_failed(int error)
     fd = -1;
 }
 
+/* The report is the player's to read, copy and delete while the game runs:
+ * FTP runs as root, which has no permission bypass on /data. Its folders are
+ * 0777 and its files 0666 whatever the umask (the title sets 077 once the
+ * report is open, before Wine starts). A logs folder an older title shell
+ * made 0700 is opened too; the parent is the launcher's, opened only when
+ * made here. */
+static int open_folder(const char *path, int open_existing)
+{
+    struct stat info;
+    if (mkdir(path, 0777) == 0) { (void)chmod(path, 0777); return 0; }
+    if (errno != EEXIST) return -1;
+    /* A link where the folder should be is refused: reports never go through one. */
+    if (lstat(path, &info) != 0) return -1;
+    if (!S_ISDIR(info.st_mode)) { errno = ENOTDIR; return -1; }
+    if (open_existing && info.st_uid == geteuid() && (info.st_mode & 0777) != 0777)
+        (void)chmod(path, 0777);
+    return 0;
+}
+
+/* A report file: never through a link, and only a regular file of the
+ * title's with no other name is emptied or opened up. */
+static int open_report_file(const char *path, int flags)
+{
+    struct stat info;
+    int opened = open(path, (flags & ~O_TRUNC) | O_NOFOLLOW, 0666);
+    if (opened < 0) return -1;
+    if (fstat(opened, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
+        info.st_uid != geteuid() || ((flags & O_TRUNC) && ftruncate(opened, 0) != 0)) {
+        int error = errno ? errno : EPERM;
+        close(opened); errno = error;
+        return -1;
+    }
+    (void)fchmod(opened, 0666);
+    return opened;
+}
+
 /* Writer thread only. The current chunk becomes the previous one and a new
  * one starts with the identity line; records stay in order across them. */
 static int rotate(void)
 {
     close(fd); fd = -1;
     if (rename(current, previous) != 0) { disk_failed(errno); return -1; }
-    fd = open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fd = open_report_file(current, O_WRONLY | O_CREAT | O_TRUNC);
     bytes = strlen(identity);
     if (fd < 0 || put_all(fd, identity, bytes) != 0) { disk_failed(errno); return -1; }
     return 0;
@@ -251,8 +287,8 @@ int pw_diagnostics_open(const char *root, const char *build, const char *profile
     if (!root || snprintf(directory, sizeof(directory), "%s/logs", root) >= (int)sizeof(directory)) {
         disk_error = ENAMETOOLONG; goto out;
     }
-    if (mkdir(root, 0700) != 0 && errno != EEXIST) { disk_error = errno; goto out; }
-    if (mkdir(directory, 0700) != 0 && errno != EEXIST) { disk_error = errno; goto out; }
+    if (open_folder(root, 0) != 0) { disk_error = errno; goto out; }
+    if (open_folder(directory, 1) != 0) { disk_error = errno; goto out; }
     snprintf(index, sizeof(index), "%s/next.txt", directory);
     counter = open(index, O_RDONLY);
     if (counter >= 0) {
@@ -263,7 +299,7 @@ int pw_diagnostics_open(const char *root, const char *build, const char *profile
     snprintf(current, sizeof(current), "%s/session-%u.log", directory, next);
     snprintf(previous, sizeof(previous), "%s/session-%u.previous.log", directory, next);
     (void)unlink(previous);
-    fd = open(current, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fd = open_report_file(current, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) { disk_error = errno; goto out; }
     /* Identity repeats on rotation so a retained tail can be identified. */
     snprintf(identity, sizeof(identity), "PW_REPORT/1 build=%s profile=%s cycle=%u pid=%ld time=%lld\n",
@@ -271,7 +307,7 @@ int pw_diagnostics_open(const char *root, const char *build, const char *profile
              (long)getpid(), (long long)time(NULL));
     bytes = strlen(identity);
     if (put_all(fd, identity, bytes) != 0) { disk_error = errno; close(fd); fd = -1; goto out; }
-    counter = open(index, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    counter = open_report_file(index, O_WRONLY | O_CREAT | O_TRUNC);
     if (counter < 0) { disk_error = errno; close(fd); fd = -1; goto out; }
     int n = snprintf(number, sizeof(number), "%u\n", (next + 1) % PW_DIAGNOSTICS_SESSIONS);
     int saved = put_all(counter, number, (size_t)n);
