@@ -354,6 +354,37 @@ static void test_remove_regions(void)
     model_unmap(NULL, at(450), 8 * PAGE);
 }
 
+/* Memory the caller filled elsewhere is mapped in whole, owned and released like the rest. */
+static void test_back_filled(void)
+{
+    const unsigned before = allocated_pages();
+    uint8_t buffer[2 * PAGE];
+    int64_t offset, spare;
+
+    assert(pw_wine_dmem_add_region(&dmem, at(420), 16 * PAGE, 0) == 0);
+    assert(model_allocate(NULL, 2 * PAGE, &offset) == 0);
+    memset(buffer, 0x3c, sizeof(buffer));
+    assert(pwrite(phys_fd, buffer, sizeof(buffer), (off_t)offset) == (ssize_t)sizeof(buffer));
+    assert(pw_wine_dmem_back_filled(&dmem, at(422), 2 * PAGE, 1, offset) == 0);
+    assert(state[422] == MAPPED && prot_of[422] == 1 && prot_of[423] == 1);
+    assert(((uint8_t *)at(422))[0] == 0x3c && ((uint8_t *)at(423))[PAGE - 1] == 0x3c);
+    assert(pw_wine_dmem_backed(&dmem, at(420), 16 * PAGE) == 2 * PAGE);
+    check_consistent();
+    /* Not over a run, not outside a region, not with protection 0; the memory stays the caller's. */
+    assert(model_allocate(NULL, PAGE, &spare) == 0);
+    assert(pw_wine_dmem_back_filled(&dmem, at(423), PAGE, 1, spare) == -1);
+    assert(pw_wine_dmem_back_filled(&dmem, at(440), PAGE, 1, spare) == -1);
+    assert(pw_wine_dmem_back_filled(&dmem, at(425), PAGE, 0, spare) == -1 && state[425] == RESERVED);
+    /* A refused protection leaves the range reserved. */
+    fail_protect = 1;
+    assert(pw_wine_dmem_back_filled(&dmem, at(425), PAGE, 1, spare) == -1 && state[425] == RESERVED);
+    assert(pw_wine_dmem_back_filled(&dmem, at(425), PAGE, 3, spare) == 0 && prot_of[425] == 3);
+    check_consistent();
+    assert(pw_wine_dmem_protect(&dmem, at(420), 8 * PAGE, 1) == 0 && ((uint8_t *)at(422))[5] == 0x3c);
+    assert(pw_wine_dmem_replace(&dmem, at(420), 16 * PAGE, 0) == 0 && allocated_pages() == before);
+    check_consistent();
+}
+
 int main(void)
 {
     PwWineDmemStats stats;
@@ -376,12 +407,13 @@ int main(void)
     test_merge_and_failures();
     test_random();
     test_remove_regions();
+    test_back_filled();
     pw_wine_dmem_stats(&dmem, &stats);
     /* memory was backed on both sides of 4 GiB */
     assert(!straddles ||
            (stats.peak_low_backed_bytes > 0 && stats.peak_low_backed_bytes < stats.peak_backed_bytes));
     printf("wine dmem passed: regions, commit, protect, replace, split and merged runs, "
-           "caller mappings, kernel failures, a full table, 20000 random operations, dropped regions and the "
+           "caller mappings, kernel failures, a full table, 20000 random operations, dropped regions, memory filled elsewhere and the "
            "below-4-GiB split%s; peak %u runs, %llu KiB, %llu KiB below 4 GiB\n",
            straddles ? "" : " (one side only)",
            stats.peak_runs, (unsigned long long)(stats.peak_backed_bytes >> 10),

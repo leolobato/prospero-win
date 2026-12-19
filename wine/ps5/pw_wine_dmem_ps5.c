@@ -589,6 +589,36 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
     return status ? -1 : 0;
 }
 
+/* ntdll: fill reserved pages of a region with what read writes there, at once. The memory is filled through a mapping
+ * of its own elsewhere and only then mapped in, so no other thread sees the pages before they hold all of it. 1 when
+ * filled; 0 when they aren't the module's, for the caller to fill its own way; -1 when it failed and they stay
+ * reserved. */
+int __wine_ps5_fill(void *address, size_t bytes, int protection, int (*read)(void *context, void *to, size_t bytes),
+                    void *context)
+{
+    const uintptr_t at = (uintptr_t)address;
+    uintptr_t scratch;
+    int64_t offset;
+    size_t piece;
+    int failed;
+
+    if (state <= 0 || !bytes || at % PAGE || bytes % PAGE || !(protection & 7) ||
+        !pw_wine_dmem_split(&dmem, at, bytes, &piece) || piece != bytes)
+        return 0;
+    if (allocate(NULL, bytes, &offset)) return -1;
+    if (map_home(NULL, bytes, offset, &scratch)) {
+        release(NULL, offset, bytes);
+        return -1;
+    }
+    failed = read(context, (void *)scratch, bytes);
+    unmap(NULL, scratch, bytes);
+    if (failed || pw_wine_dmem_back_filled(&dmem, at, bytes, (unsigned)protection & 7, offset)) {
+        release(NULL, offset, bytes);
+        return -1;
+    }
+    return 1;
+}
+
 /* For the title's log, as __wine_virtual_stats: direct memory backed now and
  * at most, its runs and refused calls, the heap's mapped and peak mapped
  * bytes, the direct memory backed below 4 GiB now and at most, then the

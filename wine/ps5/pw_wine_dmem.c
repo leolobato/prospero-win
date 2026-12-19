@@ -300,6 +300,36 @@ int pw_wine_dmem_adopt(PwWineDmem *d, uintptr_t address, size_t bytes)
     return 0;
 }
 
+int pw_wine_dmem_back_filled(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection, int64_t offset)
+{
+    const PwWineDmemOps *ops = &d->ops;
+    uint32_t i;
+
+    protection &= 7;
+    lock(d);
+    i = first_after(d, address);
+    if (!valid(d, address, bytes) || !protection || d->run_count + 1 > d->run_capacity ||
+        (i < d->run_count && d->runs[i].address < address + bytes) || ops->map(ops->context, address, bytes, offset))
+        goto failed;
+    d->stats.maps++;
+    if (protection != READ_WRITE) {
+        if (ops->protect(ops->context, address, bytes, protection)) {
+            (void)ops->unmap(ops->context, address, bytes);
+            (void)ops->reserve(ops->context, address, bytes);
+            goto failed;
+        }
+        d->stats.protects++;
+    }
+    note_backed(d, address, bytes, 1);
+    add_run(d, (PwWineDmemRun){ address, bytes, offset });
+    unlock(d);
+    return 0;
+failed:
+    d->stats.failures++;
+    unlock(d);
+    return -1;
+}
+
 int pw_wine_dmem_protect(PwWineDmem *d, uintptr_t address, size_t bytes, unsigned protection)
 {
     const uintptr_t high = address + bytes;

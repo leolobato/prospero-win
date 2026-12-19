@@ -104,6 +104,13 @@ int pw_wine_dmem_replace(PwWineDmem *, uintptr_t address, size_t bytes, unsigned
  * a fixed mapping: the direct memory it replaced is released, and the
  * range is protected like the rest but never backed. 0, or -1. */
 int pw_wine_dmem_adopt(PwWineDmem *, uintptr_t address, size_t bytes);
+/* Back a reserved range no run touches with direct memory the caller
+ * allocated and has already filled (through a mapping of its own), and give
+ * it this protection, which is not 0. The range shows nothing before it
+ * shows all of those bytes. The memory is the module's from then on and is
+ * released with the range. 0, or -1 with the range reserved and the memory
+ * still the caller's. */
+int pw_wine_dmem_back_filled(PwWineDmem *, uintptr_t address, size_t bytes, unsigned protection, int64_t offset);
 /* Commit: the backed pages and the caller's mappings keep their contents
  * and take the protection; reserved pages are backed, zeroed, first,
  * unless protection is 0. 0, or -1. */

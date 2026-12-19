@@ -25,6 +25,8 @@ void __wine_ps5_dmem_region(void *base, size_t size);
 void *__wine_ps5_mmap(void *address, size_t bytes, int protection, int flags, int fd, off_t offset);
 int __wine_ps5_munmap(void *address, size_t bytes);
 int __wine_ps5_mprotect(void *address, size_t bytes, int protection);
+int __wine_ps5_fill(void *address, size_t bytes, int protection, int (*read)(void *context, void *to, size_t bytes),
+                    void *context);
 unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
 void __wine_ps5_memory_budget(unsigned long long *total, unsigned long long *available);
 
@@ -435,6 +437,37 @@ static void test_heap_defaults(void)
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
 }
 
+static int fill_read(void *context, void *to, size_t bytes)
+{
+    const int *value = context;
+    if (*value < 0) return -1;
+    memset(to, *value, bytes);
+    return 0;
+}
+
+/* Reserved pages filled at once: the bytes come from a mapping elsewhere, then the pages show all of them. */
+static void test_fill(void)
+{
+    uint8_t *space = space_for(8), *base = space;
+    const unsigned before = used();
+    int value = 0x6b, failing = -1;
+
+    assert(!sceKernelReserveVirtualRange((void **)&base, 8 * PAGE, 0x90, PAGE));
+    __wine_ps5_dmem_region(base, 8 * PAGE);
+    assert(__wine_ps5_fill(base + PAGE, 2 * PAGE, PROT_READ, fill_read, &value) == 1);
+    assert(used() == before + 2 && base[PAGE] == 0x6b && base[3 * PAGE - 1] == 0x6b);
+    /* Read-only now, and nothing else is left mapped. */
+    assert(!__wine_ps5_mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
+    base[PAGE] = 1;
+    /* Not over pages already backed, not with protection 0, and a failed read gives its memory back. */
+    assert(__wine_ps5_fill(base + 2 * PAGE, PAGE, PROT_READ, fill_read, &value) == -1 && used() == before + 2);
+    assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_NONE, fill_read, &value) == 0);
+    assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_READ, fill_read, &failing) == -1 && used() == before + 2);
+    /* Outside a region the caller fills its own way. */
+    assert(__wine_ps5_fill(space_for(1), PAGE, PROT_READ, fill_read, &value) == 0);
+    assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == before);
+}
+
 int main(void)
 {
     uint8_t *base, *outside, *view;
@@ -557,11 +590,12 @@ int main(void)
         refuse_map = 0;
     }
     assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == 0);
+    test_fill();
     test_sections_switch();
     test_sections();
     test_heap();
     printf("wine dmem ps5 glue passed: pass-through before and outside the regions, commit, protect, "
-           "a mapping across the edge, private and shared file views, munmap, a region given back and taken again, "
+           "a mapping across the edge, private and shared file views, munmap, a region given back and taken again, pages filled at once, "
            "a refused self-check, and the heap's blocks in direct memory with headroom and spill\n");
     return 0;
 }
