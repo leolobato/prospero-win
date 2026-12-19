@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sat, 19 Dec 2026 16:00:00 +0100
+Subject: [PATCH] wined3d: Keep the system memory of a texture that has a DC.
+
+A DC made with D3DKMTCreateDCFromMemory() keeps pointing at the memory
+it was made from, but wined3d_texture_evict_sysmem() freed a texture's
+system memory whatever DCs it had. The no3d swapchain's front buffer has
+one for its whole life: swapchain_gdi_frontbuffer_updated() blits from it
+to the window. A DirectDraw game copied its primary surface, still
+cleared, to the front buffer over the whole rectangle, which only marks
+the front buffer cleared; that evicted its system memory. The next copy
+allocated new memory, and the window showed the freed block instead,
+which the heap had meanwhile given to other allocations: garbage, with
+one of the game's movie surfaces shifted inside it.
+
+A texture keeps its system memory while one of its sub-resources has a
+DC.
+---
+diff --git a/dlls/wined3d/texture.c b/dlls/wined3d/texture.c
+index 4ada3c3..1659925 100644
+--- a/dlls/wined3d/texture.c
++++ b/dlls/wined3d/texture.c
+@@ -82,88 +82,106 @@ void wined3d_texture_translate_drawable_coords(const struct wined3d_texture *tex
+         OffsetRect(rect, offset.x, offset.y);
+     }
+ 
+     if (!desc->windowed)
+         drawable_height = desc->backbuffer_height;
+     else
+     {
+         RECT client_rect;
+         GetClientRect(window, &client_rect);
+         drawable_height = client_rect.bottom - client_rect.top;
+     }
+ 
+     rect->top = drawable_height - rect->top;
+     rect->bottom = drawable_height - rect->bottom;
+ }
+ 
+ static uint32_t wined3d_resource_access_from_location(uint32_t location)
+ {
+     switch (location)
+     {
+         case WINED3D_LOCATION_DISCARDED:
+             return 0;
+ 
+         case WINED3D_LOCATION_SYSMEM:
+             return WINED3D_RESOURCE_ACCESS_CPU;
+ 
+         case WINED3D_LOCATION_BUFFER:
+         case WINED3D_LOCATION_DRAWABLE:
+         case WINED3D_LOCATION_TEXTURE_RGB:
+         case WINED3D_LOCATION_TEXTURE_SRGB:
+         case WINED3D_LOCATION_RB_MULTISAMPLE:
+         case WINED3D_LOCATION_RB_RESOLVED:
+             return WINED3D_RESOURCE_ACCESS_GPU;
+ 
+         default:
+             FIXME("Unhandled location %#x.\n", location);
+             return 0;
+     }
+ }
+ 
++static bool wined3d_texture_has_dc(const struct wined3d_texture *texture)
++{
++    unsigned int i, sub_count;
++
++    if (!texture->dc_info)
++        return false;
++
++    sub_count = texture->level_count * texture->layer_count;
++    for (i = 0; i < sub_count; ++i)
++    {
++        if (texture->dc_info[i].dc)
++            return true;
++    }
++    return false;
++}
++
+ static void wined3d_texture_evict_sysmem(struct wined3d_texture *texture)
+ {
+     struct wined3d_texture_sub_resource *sub_resource;
+     unsigned int i, sub_count;
+ 
++    /* A DC created from the system memory keeps pointing at it. */
+     if ((texture->flags & WINED3D_TEXTURE_CONVERTED)
+             || texture->resource.pin_sysmem
+-            || texture->download_count > WINED3D_TEXTURE_DYNAMIC_MAP_THRESHOLD)
++            || texture->download_count > WINED3D_TEXTURE_DYNAMIC_MAP_THRESHOLD
++            || wined3d_texture_has_dc(texture))
+     {
+         TRACE("Not evicting system memory for texture %p.\n", texture);
+         return;
+     }
+ 
+     TRACE("Evicting system memory for texture %p.\n", texture);
+ 
+     sub_count = texture->level_count * texture->layer_count;
+     for (i = 0; i < sub_count; ++i)
+     {
+         sub_resource = &texture->sub_resources[i];
+         if (sub_resource->locations == WINED3D_LOCATION_SYSMEM)
+             ERR("WINED3D_LOCATION_SYSMEM is the only location for sub-resource %u of texture %p.\n",
+                     i, texture);
+         sub_resource->locations &= ~WINED3D_LOCATION_SYSMEM;
+     }
+     wined3d_resource_free_sysmem(&texture->resource);
+ }
+ 
+ void wined3d_texture_validate_location(struct wined3d_texture *texture,
+         unsigned int sub_resource_idx, uint32_t location)
+ {
+     struct wined3d_texture_sub_resource *sub_resource;
+     DWORD previous_locations;
+ 
+     TRACE("texture %p, sub_resource_idx %u, location %s.\n",
+             texture, sub_resource_idx, wined3d_debug_location(location));
+ 
+     sub_resource = &texture->sub_resources[sub_resource_idx];
+     previous_locations = sub_resource->locations;
+     sub_resource->locations |= location;
+     if (previous_locations == WINED3D_LOCATION_SYSMEM && location != WINED3D_LOCATION_SYSMEM
+             && !--texture->sysmem_count)
+         wined3d_texture_evict_sysmem(texture);
+ 
+     TRACE("New locations flags are %s.\n", wined3d_debug_location(sub_resource->locations));
+ }
+ 
+ void wined3d_texture_invalidate_location(struct wined3d_texture *texture,
+         unsigned int sub_resource_idx, uint32_t location)
+-- 
+2.47.0
+
