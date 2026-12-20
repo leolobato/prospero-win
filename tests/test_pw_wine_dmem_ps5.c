@@ -467,9 +467,9 @@ static void test_fill(void)
     assert(!__wine_ps5_mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
     base[PAGE] = 1;
     /* Not over pages already backed, not with protection 0, and a failed read gives its memory back. */
-    assert(__wine_ps5_fill(base + 2 * PAGE, PAGE, PROT_READ, fill_read, &value) == -1 && used() == before + 2);
+    assert(__wine_ps5_fill(base + 2 * PAGE, PAGE, PROT_READ, fill_read, &value) == -4 && used() == before + 2);
     assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_NONE, fill_read, &value) == 0);
-    assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_READ, fill_read, &failing) == -1 && used() == before + 2);
+    assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_READ, fill_read, &failing) == -3 && used() == before + 2);
     /* Outside a region the caller fills its own way. */
     assert(__wine_ps5_fill(space_for(1), PAGE, PROT_READ, fill_read, &value) == 0);
     assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == before);
