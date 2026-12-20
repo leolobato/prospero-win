@@ -159,6 +159,10 @@ static int free_space(uint8_t *address, size_t bytes)
     return 1;
 }
 
+/* After a store through one view of a mapping and before a load through another: the compiler sees two addresses
+ * and may otherwise move the load ahead of the store. */
+#define OTHER_VIEW() __asm__ __volatile__("" ::: "memory")
+
 static uint8_t *space_for(size_t pages)
 {
     uint8_t *raw = mmap(NULL, (pages + 1) * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -253,8 +257,10 @@ static void test_sections(void)
     assert(__wine_ps5_mmap(two, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 2 * PAGE) == two);
     assert(used() == before + 4);
     one[2 * PAGE + 5] = 0x5a;
+    OTHER_VIEW();
     assert(two[5] == 0x5a);
     two[PAGE] = 0xa5;
+    OTHER_VIEW();
     assert(one[3 * PAGE] == 0xa5);
 
     /* The bytes are not in the fd: reads for copy-on-write views come from direct memory. */
@@ -282,6 +288,7 @@ static void test_sections(void)
         assert(its_view != MAP_FAILED);
         assert(__wine_ps5_mmap(anon, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, server, 0) == anon);
         its_view[9] = 0x77;
+        OTHER_VIEW();
         assert(anon[9] == 0x77 && used() == before + 4);
         assert(!__wine_ps5_munmap(anon, PAGE));
         munmap(its_view, PAGE);
