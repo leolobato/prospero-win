@@ -41,7 +41,9 @@ enum {
     MEMORY_TYPE = 0x0c,       /* as ps5-xash3d's heap */
     CPU_READ_WRITE = 0x03,
     CPU_GPU_READ_WRITE = 0xf2,  /* what ps5-xash3d's heap maps with */
-    RUNS = 32768,
+    /* Each chunk of a file view read in on demand can be a run of its own: Path of Exile 2 holds 17,000 while it
+     * loads an area. 3 MiB. */
+    RUNS = 131072,
 };
 
 /* WINE_PS5_WAIT_WATCHDOG: a direct-memory call slower than 50 ms is
