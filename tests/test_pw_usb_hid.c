@@ -28,7 +28,12 @@ static int modules, inits, exits, opens, closes, claims, releases, lists, busy, 
 static int internal_only, internal_lookups;
 static int device, other, more[5], total = 2, reserved, fail_first, serials;
 static atomic_int owned;
-static int active(void *h, int i) { assert(h && i == 1); return atomic_load(&owned); }
+/* Another device's descriptors, for tests that replace the radio's. */
+static const uint8_t *cfg = config;
+static unsigned cfg_size = sizeof(config), report_size, iface = 1, ep = 0x82, mps = 32;
+static uint16_t device_vid, device_pid;
+static int protocol = 1, protocols;
+static int active(void *h, int i) { assert(h && i == (int)iface); return atomic_load(&owned); }
 static PwUsbSet set;
 static int single(PwUsbHid *hid, const char *selection)
 {
@@ -59,6 +64,9 @@ static int describe(void *dev, void *out)
 {
     uint8_t d[18] = { 18,1,0,2,0,0,0,64,9,0x12,0x54,0x4f,1,2,0,0,0,1 };
     if (dev == &other) d[8] = 8;
+    if (dev == &device && device_vid) {
+        d[8] = device_vid; d[9] = device_vid >> 8; d[10] = device_pid; d[11] = device_pid >> 8;
+    }
     if (reserved && dev == &other) { d[8] = 0x4c; d[9] = 5; }
     d[16] = serials;
     memcpy(out, d, sizeof(d));
@@ -66,12 +74,20 @@ static int describe(void *dev, void *out)
 }
 static int open_device(void *dev, void **h) { if (fail_first && dev == &other) return -1; *h = dev; opens++; return 0; }
 static void close_device(void *h) { assert(h != NULL); closes++; }
-static int claim(void *h, int i) { assert(h != NULL && i == 1); claims++; return busy; }
-static int release(void *h, int i) { assert(h != NULL && i == 1); releases++; return 0; }
+static int claim(void *h, int i) { assert(h != NULL && i == (int)iface); claims++; return busy; }
+static int release(void *h, int i) { assert(h != NULL && i == (int)iface); releases++; return 0; }
 static int control(void *h, uint8_t type, uint8_t request, uint16_t value, uint16_t index,
                    uint8_t *data, uint16_t size, unsigned timeout)
 {
-    assert(h != NULL && request == 6 && timeout);
+    assert(h != NULL && timeout);
+    if (request == 3) { /* GET_PROTOCOL, only on a boot interface */
+        assert(type == 0xa1 && !value && index == iface && size == 1 && cfg != config);
+        protocols++;
+        if (protocol < 0) return -1;
+        data[0] = (uint8_t)protocol;
+        return 1;
+    }
+    assert(request == 6);
     if (value == 0x0300) { memcpy(data, (uint8_t[]){4,3,9,4}, 4); return 4; }
     if (value >= 0x0301 && value <= 0x0303) {
         int key = serials == 1 && h == &device ? 65 : 66;
@@ -80,17 +96,21 @@ static int control(void *h, uint8_t type, uint8_t request, uint16_t value, uint1
         return 4;
     }
     if (type == 0x80 && value == 0x0200 && !index) {
-        assert(size == 9 || size == sizeof(config));
-        memcpy(data, config, size);
+        assert(size == 9 || size == cfg_size);
+        memcpy(data, cfg, size);
+    } else if (cfg != config) {
+        assert(type == 0x81 && value == 0x2200 && index == iface && size == report_size);
+        memcpy(data, descriptor, size);
     } else {
-        assert(type == 0x81 && value == 0x2200 && index == 1 && size == (config[11] ? config[25] : config[50]));
+        /* A boot HID interface 0 is read too before the second HID interface refuses both. */
+        assert(type == 0x81 && value == 0x2200 && index <= 1 && size == (index == config[11] ? config[25] : config[50]));
         memcpy(data, descriptor, size);
     }
     return size;
 }
-static int interrupt(void *h, uint8_t ep, uint8_t *data, int size, int *count, unsigned timeout)
+static int interrupt(void *h, uint8_t endpoint, uint8_t *data, int size, int *count, unsigned timeout)
 {
-    assert(h != NULL && ep == 0x82 && size == 32 && timeout > 50 && timeout <= 150);
+    assert(h != NULL && endpoint == ep && size == (int)mps && timeout > 50 && timeout <= 150);
     memcpy(data, packet, sizeof(packet));
     *count = got;
     return status;
@@ -358,6 +378,168 @@ static void test_set(void)
     alarm(0);
 }
 
+static unsigned skips;
+static uint16_t skipped_vid, skipped_pid;
+static const char *skipped;
+static void record_skip(uint16_t vid, uint16_t pid, const char *reason)
+{
+    assert(reason && *reason);
+    skips++;
+    skipped_vid = vid;
+    skipped_pid = pid;
+    skipped = reason;
+}
+
+static void use(const uint8_t *configuration, unsigned size, const uint8_t *report, unsigned length,
+                uint16_t vid, uint16_t pid)
+{
+    cfg = configuration;
+    cfg_size = size;
+    report_size = length;
+    memcpy(descriptor, report, length);
+    device_vid = vid;
+    device_pid = pid;
+}
+
+/* Devices reported on leolobato/playden-ps5#32, with their own descriptors. */
+static void test_reported(void)
+{
+    /* DJI FPV Remote Controller 3: a gamepad report on a HID interface
+     * that declares a boot mouse (subclass 1, protocol 2), behind two
+     * vendor interfaces. */
+    static const uint8_t rc3_config[] = {
+        0x09,0x02,0x4a,0x00,0x03,0x01,0x00,0xc0,0xfa, 0x08,0x0b,0x00,0x02,0xff,0x43,0x01,0x05,
+        0x09,0x04,0x00,0x00,0x02,0xff,0x43,0x01,0x05, 0x07,0x05,0x01,0x02,0x40,0x00,0x00,
+        0x07,0x05,0x81,0x02,0x40,0x00,0x00, 0x09,0x04,0x01,0x00,0x00,0xff,0x43,0x01,0x05,
+        0x09,0x04,0x02,0x00,0x01,0x03,0x01,0x02,0x06, 0x09,0x21,0x11,0x01,0x00,0x01,0x22,0x32,0x00,
+        0x07,0x05,0x82,0x03,0x40,0x00,0x02 };
+    static const uint8_t rc3[] = {
+        0x05,0x01,0x09,0x05,0xa1,0x01,0xa1,0x00,0x05,0x09,0x19,0x01,0x29,0x18,0x15,0x00,0x25,0x01,
+        0x95,0x18,0x75,0x01,0x81,0x02,0x05,0x01,0x09,0x30,0x09,0x31,0x09,0x32,0x09,0x33,0x09,0x34,
+        0x16,0x6c,0xfd,0x26,0x94,0x02,0x75,0x10,0x95,0x05,0x81,0x02,0xc0,0xc0 };
+    /* A real boot mouse on the same interface stays the system's. */
+    static const uint8_t mouse[] = {
+        0x05,0x01,0x09,0x02,0xa1,0x01,0x09,0x01,0xa1,0x00,0x05,0x09,0x19,0x01,0x29,0x03,0x15,0x00,
+        0x25,0x01,0x95,0x03,0x75,0x01,0x81,0x02,0x95,0x01,0x75,0x05,0x81,0x01,0x05,0x01,0x09,0x30,
+        0x09,0x31,0x15,0x81,0x25,0x7f,0x75,0x08,0x95,0x02,0x81,0x06,0xc0,0xc0 };
+    /* Stage Tour guitar in its legacy PlayStation 3 mode (12ba:0100), from
+     * its USB Studio capture: 13 buttons, a hat and four axes, then twelve
+     * pressure bytes and four motion axes on the vendor page. The capture
+     * has no configuration descriptor: one HID interface, like the radio's. */
+    static const uint8_t guitar[] = {
+        0x05,0x01,0x09,0x05,0xa1,0x01,0x15,0x00,0x25,0x01,0x35,0x00,0x45,0x01,0x75,0x01,
+        0x95,0x0d,0x05,0x09,0x19,0x01,0x29,0x0d,0x81,0x02,0x95,0x03,0x81,0x01,0x05,0x01,
+        0x25,0x07,0x46,0x3b,0x01,0x75,0x04,0x95,0x01,0x65,0x14,0x09,0x39,0x81,0x42,0x65,
+        0x00,0x95,0x01,0x81,0x01,0x26,0xff,0x00,0x46,0xff,0x00,0x09,0x30,0x09,0x31,0x09,
+        0x32,0x09,0x35,0x75,0x08,0x95,0x04,0x81,0x02,0x06,0x00,0xff,0x09,0x20,0x09,0x21,
+        0x09,0x22,0x09,0x23,0x09,0x24,0x09,0x25,0x09,0x26,0x09,0x27,0x09,0x28,0x09,0x29,
+        0x09,0x2a,0x09,0x2b,0x95,0x0c,0x81,0x02,0x0a,0x21,0x26,0x95,0x08,0xb1,0x02,0x0a,
+        0x21,0x26,0x91,0x02,0x26,0xff,0x03,0x46,0xff,0x03,0x09,0x2c,0x09,0x2d,0x09,0x2e,
+        0x09,0x2f,0x75,0x10,0x95,0x04,0x81,0x02,0xc0 };
+    static const uint8_t guitar_config[] = {
+        9,2, 41,0, 1,1,0,0x80,50,
+        9,4,0,0,2,3,0,0,0, 9,0x21,0x11,1,0,1,0x22,sizeof(guitar),0, 7,5,0x81,3,64,0,10,
+        7,5,0x02,3,64,0,10 };
+    /* The capture's first report: no buttons, hat released, sticks centred. */
+    static const uint8_t strum[27] = { 0,0,0x0f,0x80,0x80,0xea,0x80,0 };
+    PwUsbHid hid;
+    uint8_t buf[PW_USB_PACKET_MAX];
+    int before = claims;
+
+    assert(sizeof(rc3_config) == 0x4a && sizeof(rc3) == 0x32 && sizeof(guitar) == 137);
+    use(rc3_config, sizeof(rc3_config), rc3, sizeof(rc3), 0x2ca3, 0x1021);
+    iface = 2;
+    assert(pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) == 1 && !skips);
+    assert(set.devices[0].interface_number == 2 && set.devices[0].endpoint == 0x82 &&
+           set.devices[0].packet_size == 64 && set.devices[0].report_bytes[0] == 13 &&
+           set.devices[0].application == 5 && claims == before + 1);
+    pw_usb_set_close(&set);
+    assert(protocols == 1);
+    protocol = -1; /* a stall leaves the report protocol */
+    assert(pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) == 1 && !skips && protocols == 2);
+    pw_usb_set_close(&set);
+    protocol = 0; /* boot reports would not follow the descriptor */
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && skips == 1 &&
+           !strcmp(skipped, "boot protocol active"));
+    protocol = 1;
+    uint8_t odd[sizeof(rc3_config)];
+    memcpy(odd, rc3_config, sizeof(odd));
+    odd[56] = 0xff; /* reserved protocol */
+    use(odd, sizeof(odd), rc3, sizeof(rc3), 0x2ca3, 0x1021);
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && skips == 2 &&
+           !strcmp(skipped, "reserved HID subclass or protocol"));
+    odd[56] = 2;
+    odd[55] = 2; /* reserved subclass */
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && skips == 3);
+    before = claims;
+    skips = 0;
+    use(rc3_config, sizeof(rc3_config), mouse, sizeof(mouse), 0x2ca3, 0x1021);
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && claims == before);
+    assert(skips == 1 && skipped_vid == 0x2ca3 && skipped_pid == 0x1021 &&
+           !strcmp(skipped, "report descriptor: mouse or keyboard"));
+    /* A boot keyboard with a keyboard descriptor, as the system reads it. */
+    static const uint8_t keyboard[] = {
+        0x05,0x01,0x09,0x06,0xa1,0x01,0x05,0x07,0x19,0xe0,0x29,0xe7,0x15,0x00,0x25,0x01,
+        0x75,0x01,0x95,0x08,0x81,0x02,0x95,0x06,0x75,0x08,0x26,0xff,0x00,0x19,0x00,0x29,0xff,
+        0x81,0x00,0xc0 };
+    memcpy(odd, rc3_config, sizeof(odd));
+    odd[56] = 1;
+    odd[65] = sizeof(keyboard);
+    use(odd, sizeof(odd), keyboard, sizeof(keyboard), 0x2ca3, 0x1021);
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && claims == before && skips == 2 &&
+           !strcmp(skipped, "report descriptor: mouse or keyboard"));
+    skips = 1;
+
+    use(guitar_config, sizeof(guitar_config), guitar, sizeof(guitar), 0x12ba, 0x0100);
+    iface = 0;
+    ep = 0x81;
+    mps = 64;
+    assert(single(&hid, "12BA:0100"));
+    assert(hid.report_bytes[0] == 27 && hid.packet_size == 64 && hid.endpoint == 0x81);
+    memcpy(packet, strum, sizeof(strum));
+    got = 27;
+    status = 0;
+    assert(pw_usb_hid_read(&hid, buf) == 27 && !memcmp(buf, strum, sizeof(strum)));
+    got = 26;
+    assert(!pw_usb_hid_read(&hid, buf));
+    got = 64; /* endpoint padding */
+    assert(pw_usb_hid_read(&hid, buf) == 27);
+    close_single(&hid);
+    for (unsigned i = 0; i < 4; i++) {
+        static const uint16_t pids[] = { 0x0120, 0x0140, 0x0200, 0x0210 };
+        use(guitar_config, sizeof(guitar_config), guitar, sizeof(guitar), 0x12ba, pids[i]);
+        char id[10];
+        snprintf(id, sizeof(id), "12BA:%04X", pids[i]);
+        assert(pw_usb_hid_open_all(&set, id, record_skip) == 1);
+        pw_usb_set_close(&set);
+    }
+    /* Only the instruments' own vendor page. */
+    uint8_t other_page[sizeof(guitar)];
+    memcpy(other_page, guitar, sizeof(other_page));
+    assert(other_page[73] == 6 && other_page[74] == 0 && other_page[75] == 0xff);
+    other_page[74] = 1;
+    use(guitar_config, sizeof(guitar_config), other_page, sizeof(other_page), 0x12ba, 0x0100);
+    assert(!pw_usb_hid_open_all(&set, "12BA:0100", record_skip) && skips == 2 &&
+           !strcmp(skipped, "report descriptor: vendor-defined fields"));
+    skips = 1;
+    /* The same layout from anything else is a PlayStation-style pad. */
+    before = claims;
+    use(guitar_config, sizeof(guitar_config), guitar, sizeof(guitar), 0x1209, 0x0100);
+    assert(!pw_usb_hid_open_all(&set, "1209:0100", record_skip) && claims == before);
+    assert(skips == 2 && skipped_vid == 0x1209 && skipped_pid == 0x0100 && !strcmp(skipped, "report descriptor: vendor-defined fields"));
+    use(guitar_config, sizeof(guitar_config), guitar, sizeof(guitar), 0x12ba, 0x0101);
+    assert(!pw_usb_hid_open_all(&set, "12BA:0101", record_skip) && claims == before && skips == 3);
+    /* A device with no HID interface says so. */
+    uint8_t cut[49]; /* the two vendor interfaces only */
+    memcpy(cut, rc3_config, sizeof(cut));
+    cut[2] = sizeof(cut);
+    cut[4] = 2;
+    use(cut, sizeof(cut), rc3, sizeof(rc3), 0x2ca3, 0x1021);
+    assert(!pw_usb_hid_open_all(&set, "2CA3:1021", record_skip) && skips == 4 &&
+           !strcmp(skipped, "no HID interface"));
+    assert(!lists && inits == exits && opens == closes);
+}
+
 int main(void)
 {
     PwUsbHid hid;
@@ -411,6 +593,7 @@ int main(void)
     assert(!lists && inits == exits && opens == closes && releases == 2);
     test_reader();
     test_set();
+    test_reported();
     puts("USB HID passed: selection, composite interfaces, descriptors, reports, cleanup");
     return 0;
 }

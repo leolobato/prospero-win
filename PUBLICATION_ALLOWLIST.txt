@@ -930,3 +930,4 @@ wine/patches/1068-winegstreamer-let-a-media-source-stop-wake-waiting-sample-requ
 wine/patches/1069-server-ps5-park-read-only-data-section-descriptors.patch
 wine/patches/1072-ntdll-read-in-a-read-only-view-whose-descriptor-is-not-kept.patch
 wine/patches/1073-ntdll-ps5-fill-read-only-file-views-on-demand.patch
+wine/patches/1074-winebus-ps5-log-why-a-usb-controller-is-skipped.patch

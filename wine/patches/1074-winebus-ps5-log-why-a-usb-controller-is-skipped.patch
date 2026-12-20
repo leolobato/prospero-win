@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 20 Dec 2026 16:00:00 +0100
+Subject: [PATCH] winebus: Log why a USB controller is skipped on PS5.
+
+A title's WINEDEBUG keeps only errors, so the warning that named a
+skipped USB device and its reason never reached the log, and a player
+whose controller did not show up could not tell why. Log each skipped
+device, and each forwarded one, at the error level instead.
+---
+diff --git a/dlls/winebus.sys/bus_ps5.c b/dlls/winebus.sys/bus_ps5.c
+index 8833c66..8a9796f 100644
+--- a/dlls/winebus.sys/bus_ps5.c
++++ b/dlls/winebus.sys/bus_ps5.c
+@@ -325,7 +325,8 @@ static struct ps5_usb_device *ps5_usb[PW_USB_LIMIT];
+ 
+ static void ps5_usb_skip(uint16_t vid, uint16_t pid, const char *why)
+ {
+-    WARN("USB %04x:%04x skipped: %s\n", vid, pid, why);
++    /* A title logs only errors: say why a device a player plugged in is not forwarded. */
++    ERR("PS5: USB %04x:%04x skipped: %s\n", vid, pid, why);
+ }
+ 
+ static void ps5_usb_close(struct ps5_usb_device *impl)
+@@ -467,7 +468,7 @@ static void ps5_usb_create(void)
+             continue;
+         }
+         ps5_usb[i] = impl;
+-        TRACE("USB joystick %04x:%04x interface %u uid %u %s\n", desc.vid, desc.pid, desc.input,
++        ERR("PS5: USB %04x:%04x forwarded, interface %u uid %u %s\n", desc.vid, desc.pid, desc.input,
+               desc.uid, hid->persistent ? "serial" : "session");
+     }
+ }

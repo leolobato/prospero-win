@@ -34,12 +34,18 @@ one-second limit for the emulated pads.
 
 The original reports go to HID, DirectInput and Raw Input. XInput-only games
 cannot see them. Output, feature reports and force feedback are unsupported.
-Use a single non-boot joystick or gamepad HID interface with interrupt input.
-Devices with multiple HID interfaces or protected controls are skipped.
+Use a single joystick or gamepad HID interface with interrupt input. An
+interface that declares a boot mouse or keyboard is used when its report is a
+joystick or gamepad, as some radios' is, unless it is in the boot protocol.
+Devices with multiple HID interfaces or protected controls are skipped. The
+log names each forwarded device, and each device skipped while devices are
+checked, with the reason (`PS5: USB 2ca3:1021 skipped: ...`).
 
 Both modes exclude all Sony devices (including unrelated models), busy
 interfaces and layouts with vendor-defined fields, which PlayStation-style
-pads carry. The system reports an active driver on every HID device, a test
+pads carry. PlayStation 3 instruments in their legacy mode (12ba:0100,
+0120, 0140, 0200 and 0210) keep their vendor fields: the system does not
+read them as pads. The system reports an active driver on every HID device, a test
 radio included, so the driver alone excludes nothing. There is no reliable
 mapping from pad handles to USB identities: a third-party pad with a plain
 joystick layout that the system also reads can show up twice.

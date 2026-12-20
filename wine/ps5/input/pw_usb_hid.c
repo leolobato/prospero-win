@@ -66,28 +66,44 @@ static int hex4(const char *s, uint16_t *value)
 
 static uint16_t le16(const uint8_t *p) { return p[0] | (uint16_t)p[1] << 8; }
 
+/* PlayStation 3 instruments in their legacy mode (12ba). The layout is a
+ * gamepad followed by vendor-page pressure and motion fields, as a
+ * PlayStation 3 pad's is, but the system does not read these as pads, so
+ * their vendor fields are forwarded with the rest of the report. */
+static int instrument(uint16_t vid, uint16_t pid)
+{
+    static const uint16_t pids[] = { 0x0100, 0x0120, 0x0140, 0x0200, 0x0210 };
+    if (vid != 0x12ba) return 0;
+    for (unsigned i = 0; i < sizeof(pids) / sizeof(*pids); i++)
+        if (pids[i] == pid) return 1;
+    return 0;
+}
+
 /* Leave axis/button interpretation to Wine. Check one Generic Desktop
  * joystick/gamepad application, and count input bits per ID so a padded
  * endpoint or a short transfer cannot overrun or truncate a HID report.
- * Decline layouts we cannot account for (long items, global push/pop). */
-static int reports(PwUsbHid *hid)
+ * Decline layouts we cannot account for (long items, global push/pop).
+ * NULL when the layout is accepted, else why it was not. */
+static const char *reports(PwUsbHid *hid)
 {
     uint32_t page = 0, usage = 0, size = 0, count = 0, id = 0;
     unsigned depth = 0, apps = 0, inputs = 0;
     uint32_t minimum = 0;
     int range = 0, control = 0, pointer = 0;
+    int vendor = instrument(hid->vid, hid->pid);
     uint16_t *bits = hid->report_bytes;
+    static const char malformed[] = "report descriptor: malformed or unsupported item";
 
     memset(bits, 0, sizeof(hid->report_bytes));
     for (unsigned i = 0; i < hid->length;) {
         unsigned tag = hid->descriptor[i++], n = tag & 3;
         uint32_t v = 0;
         if (n == 3) n = 4;
-        if (tag == 0xfe || n > hid->length - i) return 0;
+        if (tag == 0xfe || n > hid->length - i) return malformed;
         for (unsigned j = 0; j < n; j++) v |= (uint32_t)hid->descriptor[i++] << (8 * j);
         switch (tag & 0xfc) {
         case 0x04:
-            if (v > 0xffff) return 0;
+            if (v > 0xffff) return malformed;
             page = v;
             break;
         case 0x08: case 0x18: case 0x28: {
@@ -97,57 +113,66 @@ static int reports(PwUsbHid *hid)
              * can otherwise hide keys, consumer controls or system usages. */
             if (group == 1) {
                 if (code != 1 && code != 4 && code != 5 &&
-                    !(code >= 0x30 && code <= 0x3e) && !(code >= 0x90 && code <= 0x93)) return 0;
-            } else if (group != 2 && group != 4 && group != 5 && group != 9) return 0;
+                    !(code >= 0x30 && code <= 0x3e) && !(code >= 0x90 && code <= 0x93))
+                    return code == 2 || code == 6 || code == 7 ?
+                        "report descriptor: mouse or keyboard" : "report descriptor: non-controller usage";
+            } else if (group >= 0xff00) {
+                /* PlayStation-style pads carry vendor fields. */
+                if (!vendor || group != 0xff00) return "report descriptor: vendor-defined fields";
+            } else if (group != 2 && group != 4 && group != 5 && group != 9)
+                return "report descriptor: non-controller usage";
             if (depth && group == 1 && code < 0x30) {
-                if (code != 1) return 0;
+                if (code != 1) return "report descriptor: nested application";
                 pointer = 1;
             } else control = 1;
             if (!depth) {
-                if (usage || group != 1 || (tag & 0xfc) != 8 || (code != 4 && code != 5)) return 0;
+                if (usage || group != 1 || (tag & 0xfc) != 8 || (code != 4 && code != 5))
+                    return "report descriptor: not a joystick or gamepad";
                 usage = code;
             }
             if ((tag & 0xfc) == 0x18) {
-                if (range || (group == 1 && code < 0x30)) return 0;
+                if (range || (group == 1 && code < 0x30)) return malformed;
                 minimum = (group << 16) | code;
                 range = 1;
             } else if ((tag & 0xfc) == 0x28) {
-                if (!range || (minimum >> 16) != group || code < (minimum & 0xffff)) return 0;
-                if (group == 1 && (minimum & 0xffff) <= 0x3e && code >= 0x90) return 0;
+                if (!range || (minimum >> 16) != group || code < (minimum & 0xffff)) return malformed;
+                if (group == 1 && (minimum & 0xffff) <= 0x3e && code >= 0x90) return malformed;
                 range = 0;
             }
             break;
         }
         case 0xa0:
             if (!depth) {
-                if (apps++ || v != 1 || !usage) return 0;
+                if (apps++) return "report descriptor: more than one application";
+                if (v != 1 || !usage) return "report descriptor: not a joystick or gamepad";
                 hid->application = usage;
-            } else if (v != 0 && v != 2) return 0;
+            } else if (v != 0 && v != 2) return malformed;
             depth++;
             break;
         case 0xc0:
-            if (!depth) return 0;
+            if (!depth) return malformed;
             depth--;
             break;
         case 0x74: size = v; break;
         case 0x94: count = v; break;
         case 0x84:
-            if (!v || v > 255 || bits[0]) return 0;
+            if (!v || v > 255 || bits[0]) return malformed;
             id = v;
             break;
         case 0x14: case 0x24: case 0x34: case 0x44: case 0x54: case 0x64:
         case 0x90: case 0xb0: break; /* globals, output and feature */
-        default: return 0;
+        default: return malformed;
         case 0x80:
-            if (pointer || (!(v & 1) && (!control || !(v & 2)))) return 0;
+            if (pointer) return "report descriptor: pointer collection";
+            if (!(v & 1) && (!control || !(v & 2))) return "report descriptor: input without usage";
             if (!depth || !size || size > 32 || !count || count > PW_USB_PACKET_MAX * 8 ||
-                bits[id] + size * count > PW_USB_PACKET_MAX * 8) return 0;
+                bits[id] + size * count > PW_USB_PACKET_MAX * 8) return malformed;
             bits[id] += size * count;
             inputs++;
             break;
         }
         if (!(tag & 0x0c)) {
-            if (range) return 0;
+            if (range) return malformed;
             control = pointer = 0;
             usage = 0;
         } /* main items consume local usages */
@@ -155,36 +180,48 @@ static int reports(PwUsbHid *hid)
     for (unsigned i = 0; i < 256; i++) {
         if (!bits[i]) continue;
         bits[i] = (bits[i] + 7) / 8 + (i != 0);
-        if (bits[i] > hid->packet_size) return 0;
+        if (bits[i] > hid->packet_size) return "report larger than the endpoint packet";
     }
-    return !depth && !range && inputs;
+    if (depth || range) return malformed;
+    return inputs ? NULL : "report descriptor: no input";
 }
 
-/* Standard GET_DESCRIPTOR reads only. Never change the configuration,
- * select an alternate setting, or detach a system driver. */
-static int find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
+/* Standard GET_DESCRIPTOR and GET_PROTOCOL reads only. Never change the
+ * configuration or protocol, select an alternate setting, or detach a
+ * system driver. A boot subclass or protocol is allowed: reports() still
+ * refuses a mouse or a keyboard, and some joysticks declare a boot mouse
+ * interface. Such an interface must not be in the boot protocol, whose
+ * reports do not follow the descriptor. NULL when an interface was found,
+ * else why not. */
+static const char *find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
 {
     uint8_t config[PW_USB_DESCRIPTOR_MAX];
     unsigned total, length = 0;
-    int number = -1, found = 0;
+    int number = -1, found = 0, boot = 0;
     unsigned interfaces = 0, hid_count = 0;
+    const char *why = NULL;
+    static const char unreadable[] = "configuration descriptor unreadable";
+    static const char malformed[] = "configuration descriptor malformed";
 
-    if (api->control(handle, 0x80, 6, 0x0200, 0, config, 9, 200) != 9) return 0;
+    if (api->control(handle, 0x80, 6, 0x0200, 0, config, 9, 200) != 9) return unreadable;
     total = le16(config + 2);
     if (total < 9 || total > sizeof(config) ||
-        api->control(handle, 0x80, 6, 0x0200, 0, config, total, 200) != (int)total ||
-        config[0] != 9 || config[1] != 2 || le16(config + 2) != total) return 0;
+        api->control(handle, 0x80, 6, 0x0200, 0, config, total, 200) != (int)total) return unreadable;
+    if (config[0] != 9 || config[1] != 2 || le16(config + 2) != total) return malformed;
     for (unsigned i = 9; i < total;) {
         const uint8_t *p = config + i;
-        if (total - i < 2 || p[0] < 2 || p[0] > total - i) return 0;
+        if (total - i < 2 || p[0] < 2 || p[0] > total - i) return malformed;
         i += p[0];
         if (p[1] == 4) {
             /* Preflight to the end before claiming. Reject a second HID
              * interface even if the first looked safe. */
-            if (p[0] < 9 || p[3]) return 0;
+            if (p[0] < 9) return malformed;
+            if (p[3]) return "alternate interface settings";
             interfaces++;
-            if (p[5] == 3 && (++hid_count > 1 || p[6] || p[7])) return 0;
+            if (p[5] == 3 && ++hid_count > 1) return "more than one HID interface";
+            if (p[5] == 3 && (p[6] > 1 || p[7] > 2)) return "reserved HID subclass or protocol";
             number = p[5] == 3 ? p[2] : -1;
+            boot = p[6];
             length = 0;
         } else if (number >= 0 && p[1] == 0x21 && p[0] >= 9 && p[5] && p[6] == 0x22) {
             length = le16(p + 7);
@@ -192,16 +229,23 @@ static int find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
                    (p[2] & 15) && (p[3] & 3) == 3 && length && length <= sizeof(hid->descriptor)) {
             hid->packet_size = le16(p + 4);
             if (!hid->packet_size || hid->packet_size > PW_USB_PACKET_MAX) continue;
-            if (api->control(handle, 0x81, 6, 0x2200, number, hid->descriptor, length, 200) != (int)length)
+            if (api->control(handle, 0x81, 6, 0x2200, number, hid->descriptor, length, 200) != (int)length) {
+                why = "report descriptor unreadable";
                 continue;
+            }
             hid->length = length;
-            if (!reports(hid)) return 0;
+            if ((why = reports(hid))) return why;
+            /* A device that stalls the request is in the report protocol. */
+            uint8_t protocol = 1;
+            if (boot && api->control(handle, 0xa1, 3, 0, number, &protocol, 1, 200) == 1 && !protocol)
+                return "boot protocol active";
             hid->interface_number = number;
             hid->endpoint = p[2];
             found = 1;
         }
     }
-    return found && interfaces == config[4];
+    if (!found) return why ? why : hid_count ? "no HID input endpoint" : "no HID interface";
+    return interfaces == config[4] ? NULL : malformed;
 }
 
 typedef struct { uint16_t vid, pid; } UsbId;
@@ -272,8 +316,8 @@ static int earlier(const Candidate *a, const Candidate *b)
 /* KernelDriverActive is 1 for every HID device the system has seen, a
  * plain radio included, so it cannot tell a pad from a joystick. Pads the
  * system reads are kept out by the Sony vendor ID, by reports(), which
- * refuses the vendor fields of PlayStation-style layouts, and by a claim the
- * system refuses. Never detach a kernel driver. */
+ * refuses the vendor fields of PlayStation-style layouts (except on the
+ * listed PlayStation 3 instruments), and by a claim the system refuses. Never detach a kernel driver. */
 /* After the claim: an error, or a driver that was not there at the claim,
  * hands the device back to the system. */
 static int reserved(PwUsbHid *hid, void *handle)
@@ -374,9 +418,9 @@ unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip ski
             if (skip) skip(c->vid, c->pid, "open failed");
             continue;
         }
-        if (!find_interface(hid, &api, handle)) reason = "protected or unsupported layout";
-        else if (!admit(hid, handle)) reason = "driver state unknown";
-        else if (api.claim(handle, hid->interface_number)) reason = "busy";
+        reason = find_interface(hid, &api, handle);
+        if (!reason && !admit(hid, handle)) reason = "driver state unknown";
+        if (!reason && api.claim(handle, hid->interface_number)) reason = "busy";
         if (reason) {
             if (skip) skip(c->vid, c->pid, reason);
             hid->close(handle);
