@@ -24,6 +24,9 @@ static uint32_t rumble_left[PW_WINE_PADS],rumble_right[PW_WINE_PADS],rumble_chan
 /* The strongest since the last read: a pulse that ended before it. */
 static uint32_t rumble_peak_left[PW_WINE_PADS],rumble_peak_right[PW_WINE_PADS];
 static uint32_t pads_wanted;
+/* Indexes a driver attached (pw_wine_attach_pad), with their info. */
+static uint32_t pads_attached;
+static PwWinePadInfo pad_info[PW_WINE_PADS];
 static struct pw_title_menu menu_state={.version=PW_TITLE_MENU_VERSION};
 static PwWineNotify notify_sink;
 static void *notify_context;
@@ -246,13 +249,11 @@ static int same_pad(const PwWinePad *a,const PwWinePad *b)
            a->right_trigger==b->right_trigger && a->thumb_lx==b->thumb_lx &&
            a->thumb_ly==b->thumb_ly && a->thumb_rx==b->thumb_rx && a->thumb_ry==b->thumb_ry;
 }
-void pw_wine_set_pad_at(uint32_t index,const PwWinePad *pad)
+/* With lock held; the caller wakes the driver when it returns 1. */
+static int store_pad(uint32_t index,const PwWinePad *pad)
 {
-    int changed;
-    if(index>=PW_WINE_PADS)return;
     PwWinePad *state=&pad_state[index];
-    pthread_mutex_lock(&lock);
-    changed=(pad!=NULL)!=(state->connected!=0);
+    int changed=(pad!=NULL)!=(state->connected!=0);
     if(changed)__atomic_add_fetch(&pad_changes,1,__ATOMIC_RELAXED);
     if(!pad)state->connected=0;
     else if(!state->connected || !same_pad(pad,state)) {
@@ -260,6 +261,74 @@ void pw_wine_set_pad_at(uint32_t index,const PwWinePad *pad)
         *state=*pad;state->connected=1;
         state->packet=packet?packet:1;   /* 0 is never a packet */
     }
+    return changed;
+}
+static void reset_rumble(uint32_t index)
+{
+    rumble_left[index]=rumble_right[index]=rumble_changed[index]=0;
+    rumble_peak_left[index]=rumble_peak_right[index]=0;
+}
+int pw_wine_attach_pad(const PwWinePadInfo *info)
+{
+    static const PwWinePad idle={0};
+    int index=-1;
+    pthread_mutex_lock(&lock);
+    for(uint32_t i=PW_WINE_PADS-1;i>0 && index<0;i--) {
+        if(pad_state[i].connected || (pads_attached&(1u<<i)))continue;
+        index=(int)i;
+        pads_attached|=1u<<i;
+        if(info)pad_info[i]=*info;
+        else memset(&pad_info[i],0,sizeof(pad_info[i]));
+        pad_info[i].flags&=PW_WINE_PAD_INFO_NO_RUMBLE;
+        memset(pad_info[i].reserved,0,sizeof(pad_info[i].reserved));
+        reset_rumble(i);
+        store_pad(i,&idle);
+    }
+    pthread_mutex_unlock(&lock);
+    if(index>=0)wake_driver();
+    return index;
+}
+void pw_wine_set_attached_pad(uint32_t index,const PwWinePad *pad)
+{
+    if(index>=PW_WINE_PADS || !pad)return;
+    pthread_mutex_lock(&lock);
+    if(pads_attached&(1u<<index))store_pad(index,pad);
+    pthread_mutex_unlock(&lock);
+}
+void pw_wine_detach_pad(uint32_t index)
+{
+    int changed=0;
+    if(index>=PW_WINE_PADS)return;
+    pthread_mutex_lock(&lock);
+    if(pads_attached&(1u<<index)) {
+        pads_attached&=~(1u<<index);
+        memset(&pad_info[index],0,sizeof(pad_info[index]));
+        reset_rumble(index);
+        changed=store_pad(index,NULL);
+    }
+    pthread_mutex_unlock(&lock);
+    if(changed)wake_driver();
+}
+int pw_wine_pad_info_at(uint32_t index,PwWinePadInfo *info)
+{
+    int attached;
+    if(!info)return 0;
+    memset(info,0,sizeof(*info));
+    if(index>=PW_WINE_PADS)return 0;
+    pthread_mutex_lock(&lock);
+    attached=(pads_attached&(1u<<index))!=0;
+    if(attached)*info=pad_info[index];
+    pthread_mutex_unlock(&lock);
+    return attached;
+}
+void pw_wine_set_pad_at(uint32_t index,const PwWinePad *pad)
+{
+    int changed;
+    if(index>=PW_WINE_PADS)return;
+    pthread_mutex_lock(&lock);
+    /* A driver's controller holds this index. */
+    if(pads_attached&(1u<<index)){pthread_mutex_unlock(&lock);return;}
+    changed=store_pad(index,pad);
     pthread_mutex_unlock(&lock);
     if(changed)wake_driver();   /* the driver tells the game's windows */
 }
@@ -321,20 +390,50 @@ void pw_wine_set_rumble_at(uint32_t index,uint32_t left,uint32_t right)
     pthread_mutex_unlock(&lock);
 }
 void pw_wine_set_rumble(uint32_t left,uint32_t right){pw_wine_set_rumble_at(0,left,right);}
-int pw_wine_rumble_peak_at(uint32_t index,uint32_t *left,uint32_t *right,uint32_t *peak_left,uint32_t *peak_right)
+/* With the lock held. */
+static int take_rumble(uint32_t index,uint32_t *left,uint32_t *right,uint32_t *peak_left,uint32_t *peak_right)
 {
-    int changed;
-    if(index>=PW_WINE_PADS)return 0;
-    pthread_mutex_lock(&lock);
-    changed=(int)rumble_changed[index];rumble_changed[index]=0;
+    int changed=(int)rumble_changed[index];
+    rumble_changed[index]=0;
     if(left)*left=rumble_left[index];
     if(right)*right=rumble_right[index];
     if(peak_left)*peak_left=rumble_peak_left[index];
     if(peak_right)*peak_right=rumble_peak_right[index];
     rumble_peak_left[index]=rumble_left[index];rumble_peak_right[index]=rumble_right[index];
+    return changed;
+}
+int pw_wine_rumble_peak_at(uint32_t index,uint32_t *left,uint32_t *right,uint32_t *peak_left,uint32_t *peak_right)
+{
+    int changed;
+    if(index>=PW_WINE_PADS)return 0;
+    pthread_mutex_lock(&lock);
+    changed=take_rumble(index,left,right,peak_left,peak_right);
     pthread_mutex_unlock(&lock);
     return changed;
 }
+int pw_wine_rumble_peak_owned_at(uint32_t index,int attached,uint32_t *left,uint32_t *right,
+                                 uint32_t *peak_left,uint32_t *peak_right)
+{
+    if(index<PW_WINE_PADS) {
+        int changed=0,owned;
+        pthread_mutex_lock(&lock);
+        owned=((pads_attached>>index)&1u)==(attached!=0);
+        if(owned)changed=take_rumble(index,left,right,peak_left,peak_right);
+        pthread_mutex_unlock(&lock);
+        if(owned)return changed;
+    }
+    if(left)*left=0;
+    if(right)*right=0;
+    if(peak_left)*peak_left=0;
+    if(peak_right)*peak_right=0;
+    return 0;
+}
+static uint32_t rumble_scale=100;
+void pw_wine_set_rumble_scale(uint32_t percent)
+{
+    __atomic_store_n(&rumble_scale,percent>100?100:percent,__ATOMIC_RELAXED);
+}
+uint32_t pw_wine_rumble_scale(void){return __atomic_load_n(&rumble_scale,__ATOMIC_RELAXED);}
 int pw_wine_rumble_at(uint32_t index,uint32_t *left,uint32_t *right)
 {
     return pw_wine_rumble_peak_at(index,left,right,NULL,NULL);

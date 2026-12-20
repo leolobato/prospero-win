@@ -191,13 +191,18 @@ static const char *reports(PwUsbHid *hid)
  * system driver. A boot subclass or protocol is allowed: reports() still
  * refuses a mouse or a keyboard, and some joysticks declare a boot mouse
  * interface. Such an interface must not be in the boot protocol, whose
- * reports do not follow the descriptor. NULL when an interface was found,
- * else why not. */
+ * reports do not follow the descriptor. A device with no HID interface
+ * may instead have an Xbox 360 one (class ff/5d/01, the first of a wired
+ * pad's vendor interfaces), which needs no descriptor: its reports have a
+ * fixed layout. NULL when an interface was found, else why not. */
 static const char *find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
 {
     uint8_t config[PW_USB_DESCRIPTOR_MAX];
     unsigned total, length = 0;
     int number = -1, found = 0, boot = 0;
+    int xusb = -1, in_xusb = 0;
+    uint8_t xin = 0, xout = 0, subtype = 0;
+    unsigned xsize = 0;
     unsigned interfaces = 0, hid_count = 0;
     const char *why = NULL;
     static const char unreadable[] = "configuration descriptor unreadable";
@@ -223,6 +228,8 @@ static const char *find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
             number = p[5] == 3 ? p[2] : -1;
             boot = p[6];
             length = 0;
+            in_xusb = xusb < 0 && p[5] == 0xff && p[6] == 0x5d && p[7] == 0x01;
+            if (in_xusb) xusb = p[2];
         } else if (number >= 0 && p[1] == 0x21 && p[0] >= 9 && p[5] && p[6] == 0x22) {
             length = le16(p + 7);
         } else if (!found && number >= 0 && p[1] == 5 && p[0] >= 7 && (p[2] & 0xf0) == 0x80 &&
@@ -242,7 +249,30 @@ static const char *find_interface(PwUsbHid *hid, UsbApi *api, void *handle)
             hid->interface_number = number;
             hid->endpoint = p[2];
             found = 1;
+        } else if (in_xusb && p[1] == 0x21 && p[0] >= 5) {
+            subtype = p[4]; /* the XInput subtype: 1 gamepad, 7 guitar, 8 drums... */
+        } else if (in_xusb && p[1] == 5 && p[0] >= 7 && (p[2] & 15) && !(p[2] & 0x70) && (p[3] & 3) == 3) {
+            if ((p[2] & 0x80) && !xin) {
+                xin = p[2];
+                xsize = le16(p + 4);
+            } else if (!(p[2] & 0x80) && !xout && le16(p + 4) >= 8) {
+                xout = p[2]; /* the rumble message is the longest output */
+            }
         }
+    }
+    if (!found && !hid_count && xusb >= 0) {
+        if (!xin || xsize < PW_USB_XUSB_REPORT || xsize > PW_USB_PACKET_MAX) return "no Xbox 360 input endpoint";
+        if (interfaces != config[4]) return malformed;
+        hid->xusb = 1;
+        hid->subtype = subtype && subtype < 0x80 ? subtype : PW_USB_XUSB_GAMEPAD;
+        hid->interface_number = xusb;
+        hid->endpoint = xin;
+        hid->out_endpoint = xout;
+        hid->packet_size = xsize;
+        hid->length = 0;
+        memset(hid->report_bytes, 0, sizeof(hid->report_bytes));
+        hid->report_bytes[0] = PW_USB_XUSB_REPORT;
+        return NULL;
     }
     if (!found) return why ? why : hid_count ? "no HID input endpoint" : "no HID interface";
     return interfaces == config[4] ? NULL : malformed;
@@ -336,7 +366,13 @@ static int admit(PwUsbHid *hid, void *handle)
 
 unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip skip)
 {
+    return pw_usb_hid_open_with(set, selection, skip, PW_USB_LIMIT);
+}
+
+unsigned pw_usb_hid_open_with(PwUsbSet *set, const char *selection, PwUsbSkip skip, unsigned xusb_max)
+{
     UsbApi api = {0};
+    unsigned xusb = 0;
     PwUsbHid initial = {0};
     UsbId ids[PW_USB_LIMIT];
     void **devices = NULL;
@@ -364,7 +400,7 @@ unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip ski
         while (c.priority < filters && (ids[c.priority].vid != c.vid || ids[c.priority].pid != c.pid))
             c.priority++;
         if (filters && c.priority == filters) continue;
-        if (c.vid == 0x054c || d[17] != 1 || (d[4] && d[4] != 3 && d[4] != 239)) {
+        if (c.vid == 0x054c || d[17] != 1 || (d[4] && d[4] != 3 && d[4] != 239 && d[4] != 0xff)) {
             if (skip) skip(c.vid, c.pid, c.vid == 0x054c ? "reserved for system" : "unsupported device");
             continue;
         }
@@ -419,6 +455,9 @@ unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip ski
             continue;
         }
         reason = find_interface(hid, &api, handle);
+        /* Before the claim, so the place goes to another device. */
+        if (!reason && hid->xusb && xusb == xusb_max)
+            reason = xusb_max ? "Xbox 360 controller limit" : "Xbox 360 controllers off";
         if (!reason && !admit(hid, handle)) reason = "driver state unknown";
         if (!reason && api.claim(handle, hid->interface_number)) reason = "busy";
         if (reason) {
@@ -429,6 +468,7 @@ unsigned pw_usb_hid_open_all(PwUsbSet *set, const char *selection, PwUsbSkip ski
         hid->handle = handle;
         hid->persistent = c->identity && !c->duplicate;
         hid->identity = hid->persistent ? c->identity : set->count + 1;
+        xusb += hid->xusb;
         set->count++;
     }
     free(list);
@@ -444,6 +484,11 @@ int pw_usb_hid_read(PwUsbHid *hid, uint8_t packet[PW_USB_PACKET_MAX])
     if ((uint32_t)status == 0x80240007u) { hid->timeouts++; return 0; } /* sceUsbd timeout */
     if (status) return -1;
     if (got <= 0 || got > hid->packet_size) { hid->short_reads++; return 0; }
+    /* An Xbox 360 interface also sends LED and rumble status messages. */
+    if (hid->xusb) {
+        if (!pw_usb_xusb_state(packet, got, NULL)) { hid->unknown_ids++; return 0; }
+        return PW_USB_XUSB_REPORT;
+    }
     size = hid->report_bytes[0] ? hid->report_bytes[0] : hid->report_bytes[packet[0]];
     if (!size) { hid->unknown_ids++; return 0; }
     if (got < size) { hid->short_reads++; return 0; }
@@ -490,7 +535,7 @@ static void *read_reports(void *arg)
         pthread_mutex_lock(&r->lock);
         if (n < 0) {
             if (revoked) {
-                hid->revoked = 1;
+                __atomic_store_n(&hid->revoked, 1, __ATOMIC_RELEASE);
                 hid->dropped += r->count;
                 r->count = 0;
             }
@@ -557,10 +602,172 @@ static void stop_reader(PwUsbHid *hid)
     hid->reader = NULL;
 }
 
+/* Xbox 360 output has a thread of its own: an interrupt OUT transfer can
+ * wait for the device, and neither the reader's outstanding read nor the
+ * bus thread may wait for it. Only the newest rumble is kept. A transfer the
+ * device refuses is tried again a few times, unless a newer one replaces it:
+ * a lost stop would leave the motors running. Nothing is sent once the
+ * system has taken the device back. */
+enum { USB_OUTPUT_TRIES = 8, USB_OUTPUT_RETRY_MS = 50 };
+
+struct PwUsbWriter {
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    int stop, led_pending, rumble_pending, led_tries, rumble_tries;
+    uint8_t led, rumble[2], sent[2];
+};
+
+static int taken_back(PwUsbHid *hid)
+{
+    return __atomic_load_n(&hid->revoked, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int send_output(PwUsbHid *hid, uint8_t *message, int length)
+{
+    int got = 0;
+    if (taken_back(hid)) return 0;
+    int status = hid->interrupt(hid->handle, hid->out_endpoint, message, length, &got, 100);
+    if (status || got != length) {
+        __atomic_add_fetch(&hid->unwritten, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    return 1;
+}
+
+static void *write_output(void *arg)
+{
+    PwUsbHid *hid = arg;
+    struct PwUsbWriter *w = hid->writer;
+
+    pthread_mutex_lock(&w->lock);
+    for (;;) {
+        while (!w->stop && !w->led_pending && !w->rumble_pending)
+            pthread_cond_wait(&w->ready, &w->lock);
+        if (w->stop) break;
+        if (taken_back(hid)) {
+            w->led_pending = w->rumble_pending = 0;
+            continue;
+        }
+        uint8_t message[8] = {0};
+        int length, rumble = !w->led_pending;
+        if (rumble) {
+            message[1] = length = 8;
+            message[3] = w->rumble[0];
+            message[4] = w->rumble[1];
+            w->rumble_pending = 0;
+        } else {
+            message[0] = 1;
+            message[1] = length = 3;
+            message[2] = w->led;
+            w->led_pending = 0;
+        }
+        pthread_mutex_unlock(&w->lock);
+        int sent = send_output(hid, message, length);
+        pthread_mutex_lock(&w->lock);
+        if (sent) {
+            if (rumble) memcpy(w->sent, message + 3, 2);
+            continue;
+        }
+        /* Again, unless a newer one is waiting or the device is gone. */
+        int *pending = rumble ? &w->rumble_pending : &w->led_pending;
+        int *tries = rumble ? &w->rumble_tries : &w->led_tries;
+        if (*pending || taken_back(hid) || ++*tries >= USB_OUTPUT_TRIES) continue;
+        *pending = 1;
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += USB_OUTPUT_RETRY_MS * 1000000L;
+        if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+        while (!w->stop && pthread_cond_timedwait(&w->ready, &w->lock, &until) == 0) {
+        }
+    }
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+static struct PwUsbWriter *writer(PwUsbHid *hid)
+{
+    if (!hid->handle || !hid->xusb || !hid->out_endpoint || taken_back(hid)) return NULL;
+    if (hid->writer) return hid->writer;
+    struct PwUsbWriter *w = calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    if (pthread_mutex_init(&w->lock, NULL)) goto fail;
+    if (pthread_cond_init(&w->ready, NULL)) goto destroy_lock;
+    hid->writer = w;
+    if (!pthread_create(&w->thread, NULL, write_output, hid)) return w;
+    hid->writer = NULL;
+    pthread_cond_destroy(&w->ready);
+destroy_lock:
+    pthread_mutex_destroy(&w->lock);
+fail:
+    free(w);
+    return NULL;
+}
+
+void pw_usb_xusb_rumble(PwUsbHid *hid, uint8_t left, uint8_t right)
+{
+    struct PwUsbWriter *w = writer(hid);
+    if (!w) return;
+    pthread_mutex_lock(&w->lock);
+    w->rumble[0] = left;
+    w->rumble[1] = right;
+    w->rumble_pending = 1;
+    w->rumble_tries = 0;
+    pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->lock);
+}
+
+void pw_usb_xusb_led(PwUsbHid *hid, uint8_t pattern)
+{
+    struct PwUsbWriter *w = writer(hid);
+    if (!w) return;
+    pthread_mutex_lock(&w->lock);
+    w->led = pattern;
+    w->led_pending = 1;
+    w->led_tries = 0;
+    pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->lock);
+}
+
+/* After the reader: stop motors a game left running. */
+static void stop_writer(PwUsbHid *hid)
+{
+    struct PwUsbWriter *w = hid->writer;
+    if (!w) return;
+    pthread_mutex_lock(&w->lock);
+    w->stop = 1;
+    pthread_cond_signal(&w->ready);
+    pthread_mutex_unlock(&w->lock);
+    pthread_join(w->thread, NULL);
+    if (!taken_back(hid) && (w->sent[0] || w->sent[1] || (w->rumble_pending && (w->rumble[0] || w->rumble[1])))) {
+        uint8_t stop[8] = { 0, 8 };
+        send_output(hid, stop, sizeof(stop));
+    }
+    pthread_cond_destroy(&w->ready);
+    pthread_mutex_destroy(&w->lock);
+    free(w);
+    hid->writer = NULL;
+}
+
+int pw_usb_xusb_state(const uint8_t *report, int length, PwUsbXusbState *state)
+{
+    if (length < PW_USB_XUSB_REPORT || report[0] || report[1] != PW_USB_XUSB_REPORT) return 0;
+    if (!state) return 1;
+    state->buttons = le16(report + 2) & 0xf7ff; /* 0x0800 is no button */
+    state->left_trigger = report[4];
+    state->right_trigger = report[5];
+    state->thumb_lx = (int16_t)le16(report + 6);
+    state->thumb_ly = (int16_t)le16(report + 8);
+    state->thumb_rx = (int16_t)le16(report + 10);
+    state->thumb_ry = (int16_t)le16(report + 12);
+    return 1;
+}
+
 void pw_usb_hid_close(PwUsbHid *hid)
 {
     if (!hid->handle) return;
     stop_reader(hid);
+    stop_writer(hid);
     hid->release(hid->handle, hid->interface_number);
     hid->close(hid->handle);
     hid->handle = NULL;

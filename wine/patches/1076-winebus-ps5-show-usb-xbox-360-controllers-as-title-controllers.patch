@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 20 Dec 2026 18:00:00 +0100
+Subject: [PATCH] winebus: Show USB Xbox 360 controllers as title controllers on PS5.
+
+A wired Xbox 360 controller, guitar or drum kit has no HID interface:
+its interface is vendor class ff/5d/01 with a fixed 20-byte report, and
+patch 1061 forwarded only HID interfaces, so games never saw one. In a
+title, XInput reads only the title's controllers (patch 0471), so a
+forwarded HID device would not reach it either.
+
+The USB reader now also opens such an interface on a device with no HID
+interface. Its reports are XInput states, so the bus attaches it to the
+title as a controller of its own (pw_wine_attach_pad), at the highest
+free index so that the title's users keep theirs, and writes each state
+there. XInput then reads it like the title's pads, and the bus's HID
+gamepad for that index (patch 0966) shows it to DirectInput and Raw
+Input. The game's rumble for that index goes to its motors, at the
+game's rumble strength (pw_wine_rumble_scale) and held as briefly as the
+DualSense's (pw_rumble.h); the title's own loop no longer takes that
+index's rumble (pw_wine_rumble_peak_owned_at). Its LED lights the index's
+quadrant. At most three are opened, and with PlayStation controllers
+(WINE_PS5_PAD=dualshock4) none: the USB reader skips them before
+claiming them, so their places go to other devices.
+---
+diff --git a/dlls/winebus.sys/bus_ps5.c b/dlls/winebus.sys/bus_ps5.c
+index 8a9796f155..d0d3049601 100644
+--- a/dlls/winebus.sys/bus_ps5.c
++++ b/dlls/winebus.sys/bus_ps5.c
+@@ -44,6 +44,7 @@
+ #include "unix_private.h"
+ #ifdef __PROSPERO__
+ #include "pw_usb_hid.h"
++#include "pw_rumble.h"
+ #endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+@@ -309,7 +310,7 @@ static void ps5_notice_later(void)
+ #ifdef __PROSPERO__
+ /* One selected USB joystick alongside the title's virtual pads. The
+  * descriptor and transfers are the device's own, as for a hidraw device.
+- * No writes, feature requests or haptics go to the USB device. */
++ * No writes, feature requests or haptics go to a HID device. */
+ struct ps5_usb_device
+ {
+     struct unix_device unix_device;
+@@ -339,11 +340,139 @@ static void ps5_usb_close(struct ps5_usb_device *impl)
+           hid->saturated, hid->dropped + impl->queue_failures, hid->revoked);
+ }
+ 
++/* A USB Xbox 360 interface (class ff/5d/01) has no HID descriptor to
++ * forward. Its fixed report is an XInput state, so it becomes one of the
++ * title's controllers (pw_wine_attach_pad) and reaches XInput and, as an
++ * Xbox 360 controller like the title's, HID. The highest free index keeps
++ * the title's users where they are. XInput reports its model and subtype,
++ * so a guitar or drums reads as an instrument. The game's rumble goes to
++ * its motors at the game's Rumble strength, held as briefly as on the
++ * DualSense (pw_rumble.h), and its LED shows its index. */
++struct ps5_xusb_slot
++{
++    PwUsbHid hid;
++    int index;  /* in the title's sink, or -1 once detached */
++    PwRumbleHold hold;
++};
++
++/* PwWinePadInfo */
++#define TITLE_PAD_NO_RUMBLE 1
++struct title_pad_info
++{
++    UINT16 vid, pid;
++    BYTE subtype;
++    BYTE flags;
++    BYTE reserved[2];
++};
++
++static struct ps5_xusb_slot *ps5_xusb[PW_USB_LIMIT];
++static int (*title_attach_pad)(const struct title_pad_info *info);
++static void (*title_set_attached_pad)(UINT32 index, const struct title_pad_state *state);
++static void (*title_detach_pad)(UINT32 index);
++/* Only an attached controller's rumble: a title user given the same index
++ * never takes it, nor this bus the user's. */
++static int (*title_rumble_owned_at)(UINT32 index, int attached, UINT32 *left, UINT32 *right,
++                                    UINT32 *peak_left, UINT32 *peak_right);
++static UINT32 (*title_rumble_scale)(void);
++
++static void ps5_xusb_close(struct ps5_xusb_slot *slot)
++{
++    PwUsbHid *hid = &slot->hid;
++    if (slot->index >= 0) title_detach_pad(slot->index);
++    slot->index = -1;
++    if (!hid->handle) return;
++    pw_usb_hid_close(hid);
++    TRACE("USB %04x:%04x delivered=%u timeout=%u short=%u other=%u full=%u dropped=%u revoked=%u unwritten=%u\n",
++          hid->vid, hid->pid, hid->delivered, hid->timeouts, hid->short_reads, hid->unknown_ids,
++          hid->saturated, hid->dropped, hid->revoked, hid->unwritten);
++}
++
++/* Called with ps5_cs, for each device the set opened as an Xbox 360 one. */
++static BOOL ps5_xusb_attach(unsigned int i, PwUsbHid *hid)
++{
++    struct title_pad_info info = {.vid = hid->vid, .pid = hid->pid, .subtype = hid->subtype,
++                                  .flags = hid->out_endpoint ? 0 : TITLE_PAD_NO_RUMBLE};
++    struct ps5_xusb_slot *slot;
++    const char *why = NULL;
++    int index = -1;
++
++    if (ps5_dualshock4) why = "an Xbox 360 controller beside PlayStation controllers";
++    else if (!title_attach_pad || !title_set_attached_pad || !title_detach_pad || !title_rumble_owned_at)
++        why = "the title cannot hold another controller";
++    else if ((index = title_attach_pad(&info)) < 0) why = "no free controller";
++    if (why || !(slot = calloc(1, sizeof(*slot))))
++    {
++        ps5_usb_skip(hid->vid, hid->pid, why ? why : "out of memory");
++        if (index >= 0) title_detach_pad(index);
++        pw_usb_hid_close(hid);
++        return FALSE;
++    }
++    slot->hid = *hid;
++    hid->handle = NULL; /* The slot now owns this handle. */
++    slot->index = index;
++    ps5_xusb[i] = slot;
++    pw_usb_xusb_led(&slot->hid, 6 + index); /* 6..9 light quadrant 1..4 */
++    ERR("PS5: USB %04x:%04x forwarded, Xbox 360 interface %u as XInput controller %d, subtype %u\n",
++        hid->vid, hid->pid, hid->interface_number, index, hid->subtype);
++    return TRUE;
++}
++
++/* Called with ps5_cs. The newest of a bounded batch of reports wins, as
++ * the title's pads keep only their newest state. */
++static void ps5_xusb_poll(struct ps5_xusb_slot *slot)
++{
++    BYTE packet[PW_USB_PACKET_MAX];
++    PwUsbXusbState state;
++    struct title_pad_state pad;
++    UINT32 left, right, peak_left, peak_right, out_left, out_right, scale;
++    unsigned int j;
++    int changed;
++
++    if (slot->index < 0) return;
++    for (j = 0; j < 16; ++j)
++    {
++        int length = pw_usb_hid_poll(&slot->hid, packet);
++        if (length < 0)
++        {
++            ps5_xusb_close(slot);
++            ps5_notice_later();
++            return;
++        }
++        if (!length) break;
++        if (!pw_usb_xusb_state(packet, length, &state)) continue;
++        memset(&pad, 0, sizeof(pad));
++        pad.connected = 1;
++        pad.buttons = state.buttons;
++        pad.left_trigger = state.left_trigger;
++        pad.right_trigger = state.right_trigger;
++        pad.thumb_lx = state.thumb_lx;
++        pad.thumb_ly = state.thumb_ly;
++        pad.thumb_rx = state.thumb_rx;
++        pad.thumb_ry = state.thumb_ry;
++        title_set_attached_pad(slot->index, &pad);
++        ++slot->hid.delivered;
++    }
++    /* The game's XInputSetState, or its HID haptics, for this index. */
++    changed = title_rumble_owned_at(slot->index, 1, &left, &right, &peak_left, &peak_right);
++    if (!pw_rumble_hold_step(&slot->hold, monotonic_ns() / 1000000, changed, left, right, peak_left, peak_right,
++                             &out_left, &out_right))
++        return;
++    scale = title_rumble_scale ? title_rumble_scale() : 100;
++    if (scale > 100) scale = 100;
++    pw_usb_xusb_rumble(&slot->hid, (out_left >> 8) * scale / 100, (out_right >> 8) * scale / 100);
++}
++
+ static void ps5_usb_release(BOOL unpublished)
+ {
+     unsigned int i;
+     for (i = 0; i < PW_USB_LIMIT; ++i)
+     {
++        if (ps5_xusb[i])
++        {
++            ps5_xusb_close(ps5_xusb[i]);
++            free(ps5_xusb[i]);
++            ps5_xusb[i] = NULL;
++        }
+         if (!ps5_usb[i]) continue;
+         ps5_usb_close(ps5_usb[i]);
+         if (unpublished) free(ps5_usb[i]);
+@@ -357,7 +486,7 @@ static void ps5_usb_exit_if_idle(void)
+     unsigned int i;
+     if (!ps5_usb_set.count) return;
+     for (i = 0; i < PW_USB_LIMIT; ++i)
+-        if (ps5_usb[i] && ps5_usb[i]->hid.handle) return;
++        if ((ps5_usb[i] && ps5_usb[i]->hid.handle) || (ps5_xusb[i] && ps5_xusb[i]->hid.handle)) return;
+     pw_usb_set_close(&ps5_usb_set);
+ }
+ 
+@@ -365,7 +494,7 @@ static BOOL ps5_usb_started(void)
+ {
+     unsigned int i;
+     for (i = 0; i < PW_USB_LIMIT; ++i)
+-        if (ps5_usb[i] && ps5_usb[i]->started) return TRUE;
++        if ((ps5_usb[i] && ps5_usb[i]->started) || (ps5_xusb[i] && ps5_xusb[i]->index >= 0)) return TRUE;
+     return FALSE;
+ }
+ 
+@@ -441,11 +570,19 @@ static void ps5_usb_create(void)
+     static const char digits[] = "0123456789ABCDEF";
+     unsigned int i, j;
+ 
+-    pw_usb_hid_open_all(&ps5_usb_set, selection, ps5_usb_skip);
++    /* Xbox 360 devices become title controllers, of which three are left
++     * beside the first; with PlayStation controllers, none. */
++    pw_usb_hid_open_with(&ps5_usb_set, selection, ps5_usb_skip, ps5_dualshock4 ? 0 : 3);
+     for (i = 0; i < ps5_usb_set.count; ++i)
+     {
+         PwUsbHid *hid = &ps5_usb_set.devices[i];
+-        struct ps5_usb_device *impl = raw_device_create(&ps5_usb_vtbl, sizeof(*impl));
++        struct ps5_usb_device *impl;
++        if (hid->xusb)
++        {
++            ps5_xusb_attach(i, hid);
++            continue;
++        }
++        impl = raw_device_create(&ps5_usb_vtbl, sizeof(*impl));
+         if (!impl)
+         {
+             pw_usb_hid_close(hid);
+@@ -482,6 +619,7 @@ static void ps5_usb_poll(void)
+     for (i = 0; i < PW_USB_LIMIT; ++i)
+     {
+         struct ps5_usb_device *impl = ps5_usb[i];
++        if (ps5_xusb[i]) ps5_xusb_poll(ps5_xusb[i]);
+         if (!impl || !impl->started) continue;
+         if (!impl->removed)
+         {
+@@ -1002,6 +1140,13 @@ NTSTATUS ps5_bus_init(void *args)
+     title_pads_ask = dlsym(RTLD_DEFAULT, "pw_wine_pads_ask");
+     title_pad_notify = dlsym(RTLD_DEFAULT, "pw_wine_pad_notify");
+     title_pad_extra = dlsym(RTLD_DEFAULT, "pw_wine_pad_extra_at");
++#ifdef __PROSPERO__
++    title_attach_pad = dlsym(RTLD_DEFAULT, "pw_wine_attach_pad");
++    title_set_attached_pad = dlsym(RTLD_DEFAULT, "pw_wine_set_attached_pad");
++    title_detach_pad = dlsym(RTLD_DEFAULT, "pw_wine_detach_pad");
++    title_rumble_owned_at = dlsym(RTLD_DEFAULT, "pw_wine_rumble_peak_owned_at");
++    title_rumble_scale = dlsym(RTLD_DEFAULT, "pw_wine_rumble_scale");
++#endif
+     if (!title_pad) return STATUS_NOT_SUPPORTED;
+     identity = getenv("WINE_PS5_PAD");
+     ps5_dualshock4 = identity && !strcmp(identity, "dualshock4");

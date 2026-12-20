@@ -93,6 +93,17 @@ typedef struct PwWinePad {
     int16_t thumb_lx,thumb_ly,thumb_rx,thumb_ry;
 } PwWinePad;
 
+/* A controller a driver reads itself, such as a USB Xbox 360 device: its
+ * model, XInput subtype (XINPUT_DEVSUBTYPE_*: 1 gamepad, 7 guitar...) and
+ * PW_WINE_PAD_INFO_* flags. */
+enum { PW_WINE_PAD_INFO_NO_RUMBLE=1 };   /* nothing to send rumble to */
+typedef struct PwWinePadInfo {
+    uint16_t vid,pid;
+    uint8_t subtype;
+    uint8_t flags;
+    uint8_t reserved[2];
+} PwWinePadInfo;
+
 /* What a PlayStation controller has beside an XInput gamepad: the
  * touchpad's click, Share (the DualSense's Create) and the first finger on
  * the touchpad. The title keeps it next to the gamepad when the game sees
@@ -194,6 +205,30 @@ int pw_wine_pad_at(uint32_t index,PwWinePad *pad);
 /* The same without noting the controller as asked for: winebus reads every
  * controller in every game. */
 int pw_wine_pad_peek(uint32_t index,PwWinePad *pad);
+/* A driver's own controller. It takes the highest free index, so that the
+ * title's users keep theirs (they fill 1..3 upwards): the index of a
+ * controller that is not connected and has no driver's, among 1..3, or -1
+ * when none is free. It reads as connected and idle from then on, and the
+ * title's pw_wine_set_pad_at no longer changes it until it is detached.
+ * Its rumble is read with pw_wine_rumble_peak_owned_at. */
+int pw_wine_attach_pad(const PwWinePadInfo *info);
+/* Its newest state: ignored unless index is attached. */
+void pw_wine_set_attached_pad(uint32_t index,const PwWinePad *pad);
+/* Disconnects it and gives the index back to the title. */
+void pw_wine_detach_pad(uint32_t index);
+/* 1 and the attached controller's info, else 0 and zeros: the title's
+ * pads are gamepads. */
+int pw_wine_pad_info_at(uint32_t index,PwWinePadInfo *info);
+/* pw_wine_rumble_peak_at for one owner of index: attached 1 for a driver's
+ * controller (pw_wine_attach_pad), 0 for the title's. For the other owner
+ * it reads and changes nothing and returns 0 with zeros, so neither takes
+ * the rumble meant for the other. */
+int pw_wine_rumble_peak_owned_at(uint32_t index,int attached,uint32_t *left,uint32_t *right,
+                                 uint32_t *peak_left,uint32_t *peak_right);
+/* The game's Rumble strength in percent (0..100), for drivers that send
+ * rumble themselves. 100 until the title sets it. */
+void pw_wine_set_rumble_scale(uint32_t percent);
+uint32_t pw_wine_rumble_scale(void);
 /* A game looked for the controllers in mask some other way than XInput. */
 void pw_wine_pads_ask(uint32_t mask);
 /* Tell the game's windows that the controllers changed, as a connection does. */

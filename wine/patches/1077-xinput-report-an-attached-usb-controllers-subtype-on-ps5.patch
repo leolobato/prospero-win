@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 20 Dec 2026 18:05:00 +0100
+Subject: [PATCH] xinput: Report an attached USB controller's subtype on PS5.
+
+A USB Xbox 360 device the bus attaches to the title (patch 1076) may be a
+guitar or a drum kit, which games such as rhythm games find by its XInput
+subtype. XInputGetCapabilities(Ex) now report the subtype and model the
+title holds for that controller (pw_wine_pad_info_at), and, as for HID
+controllers, XINPUT_FLAG_GAMEPAD leaves out one that is not a gamepad.
+One with no output endpoint claims no force feedback. The title's own pads stay wired Xbox 360 gamepads. A new Unix call
+carries the details; its parameters hold no pointers, so the WoW64 call
+is the same.
+---
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 42f05b191d..21598255a2 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -1297,14 +1297,21 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+ 
+     if (has_title_pad())
+     {
++        struct xinput_pad_info_params info = {.index = index};
+         XINPUT_STATE state;
++        BYTE subtype = XINPUT_DEVSUBTYPE_GAMEPAD;
+ 
+         if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+         if (!title_pad_state(index, &state)) return ERROR_DEVICE_NOT_CONNECTED;
++        /* A USB Xbox 360 device the bus attached keeps its model and
++         * subtype: a guitar or drums is an instrument to the game. */
++        if (index && __wine_unix_call(title_pad, unix_pad_info, &info)) info.attached = 0;
++        if (info.attached && info.subtype) subtype = info.subtype;
++        if (flags & XINPUT_FLAG_GAMEPAD && subtype != XINPUT_DEVSUBTYPE_GAMEPAD) return ERROR_DEVICE_NOT_CONNECTED;
+         /* What a wired Xbox 360 controller reports, which games look for. */
+         memset(caps, 0, sizeof(*caps));
+         caps->Capabilities.Type = XINPUT_DEVTYPE_GAMEPAD;
+-        caps->Capabilities.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
++        caps->Capabilities.SubType = subtype;
+         caps->Capabilities.Flags = XINPUT_CAPS_FFB_SUPPORTED;
+         caps->Capabilities.Gamepad.wButtons = 0xf3ff;
+         caps->Capabilities.Gamepad.bLeftTrigger = 0xff;
+@@ -1315,8 +1322,15 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+         caps->Capabilities.Gamepad.sThumbRY = (SHORT)0xffc0;
+         caps->Capabilities.Vibration.wLeftMotorSpeed = 0xff;
+         caps->Capabilities.Vibration.wRightMotorSpeed = 0xff;
+-        caps->VendorId = 0x045e;
+-        caps->ProductId = 0x028e;
++        /* One with no way to send it rumble claims none. */
++        if (info.attached && (info.flags & XINPUT_PAD_INFO_NO_RUMBLE))
++        {
++            caps->Capabilities.Flags &= ~XINPUT_CAPS_FFB_SUPPORTED;
++            caps->Capabilities.Vibration.wLeftMotorSpeed = 0;
++            caps->Capabilities.Vibration.wRightMotorSpeed = 0;
++        }
++        caps->VendorId = info.attached ? info.vid : 0x045e;
++        caps->ProductId = info.attached ? info.pid : 0x028e;
+         caps->VersionNumber = 0x0114;
+         return ERROR_SUCCESS;
+     }
+diff --git a/dlls/xinput1_3/unixlib.c b/dlls/xinput1_3/unixlib.c
+index 9dfda88e39..bab4a32638 100644
+--- a/dlls/xinput1_3/unixlib.c
++++ b/dlls/xinput1_3/unixlib.c
+@@ -40,6 +40,15 @@
+  * are missing and xinput uses HID. */
+ static int (*title_pad)( UINT32 index, struct xinput_pad_state *state );
+ static void (*title_rumble)( UINT32 index, UINT32 left, UINT32 right );
++/* PwWinePadInfo; missing from an older title's ntdll, whose pads are all gamepads. */
++struct title_pad_info
++{
++    UINT16 vid, pid;
++    BYTE subtype;
++    BYTE flags;
++    BYTE reserved[2];
++};
++static int (*title_pad_info)( UINT32 index, struct title_pad_info *info );
+ 
+ /* WINE_PS5_PAD=dualshock4: winebus shows the title's controllers as DualShock
+  * 4s, for which Windows has no XInput controllers. Controllers 0..3 are then
+@@ -54,6 +63,7 @@ static NTSTATUS pad_init( void *args )
+ 
+     title_pad = dlsym( RTLD_DEFAULT, "pw_wine_pad_at" );
+     title_rumble = dlsym( RTLD_DEFAULT, "pw_wine_set_rumble_at" );
++    title_pad_info = dlsym( RTLD_DEFAULT, "pw_wine_pad_info_at" );
+     title_pad_hidden = identity && !strcmp( identity, "dualshock4" );
+     return title_pad ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+ }
+@@ -76,11 +86,25 @@ static NTSTATUS pad_rumble( void *args )
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS pad_info( void *args )
++{
++    struct xinput_pad_info_params *params = args;
++    struct title_pad_info info = {0};
++
++    params->attached = title_pad_info && !title_pad_hidden && title_pad_info( params->index, &info );
++    params->vid = info.vid;
++    params->pid = info.pid;
++    params->subtype = info.subtype;
++    params->flags = info.flags;
++    return STATUS_SUCCESS;
++}
++
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+     pad_init,
+     pad_state,
+     pad_rumble,
++    pad_info,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
+@@ -92,6 +116,7 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+     pad_init,
+     pad_state,
+     pad_rumble,
++    pad_info,
+ };
+ 
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
+diff --git a/dlls/xinput1_3/unixlib.h b/dlls/xinput1_3/unixlib.h
+index c35b390beb..cbe7e7c989 100644
+--- a/dlls/xinput1_3/unixlib.h
++++ b/dlls/xinput1_3/unixlib.h
+@@ -52,11 +52,28 @@ struct xinput_rumble_params
+     UINT32 right;
+ };
+ 
++/* A controller a driver attached to the title (a USB Xbox 360 device,
++ * pw_wine_pad_info_at): its model and XInput subtype, and whether it has
++ * motors to drive. attached is 0 for the title's own pads, which are
++ * gamepads with rumble. */
++#define XINPUT_PAD_INFO_NO_RUMBLE 1
++struct xinput_pad_info_params
++{
++    UINT32 index;
++    UINT32 attached;
++    UINT16 vid;
++    UINT16 pid;
++    BYTE subtype;
++    BYTE flags;
++    BYTE reserved[2];
++};
++
+ enum xinput_unix_funcs
+ {
+     unix_pad_init,
+     unix_pad_state,
+     unix_pad_rumble,
++    unix_pad_info,
+     unix_funcs_count,
+ };
+ 

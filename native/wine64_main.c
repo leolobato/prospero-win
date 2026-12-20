@@ -2221,6 +2221,7 @@ int main(int argc, char **argv)
     uint32_t (*pads_wanted)(void) = NULL;
     /* Newer ntdll: the sink's rumble with the pulses between two reads. */
     int (*rumble_peak_at)(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) = NULL;
+    int (*rumble_owned_at)(uint32_t, int, uint32_t *, uint32_t *, uint32_t *, uint32_t *) = NULL;
     static PwRumbleHold rumble_holds[PW_PAD_PLAYERS + 1];
     static int32_t rumble_users[PW_PAD_PLAYERS];   /* whose pad each player's hold is about */
     uint64_t players_from = 0;   /* the tick a game first asked for controllers 1..3 */
@@ -2774,6 +2775,13 @@ int main(int argc, char **argv)
                 (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_rumble");
             rumble_peak_at = (int (*)(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *))
                 (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_rumble_peak_at");
+            /* A USB Xbox 360 controller winebus attached to an index
+             * (patch 1076) takes that index's rumble, at this strength. */
+            rumble_owned_at = (int (*)(uint32_t, int, uint32_t *, uint32_t *, uint32_t *, uint32_t *))
+                (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_rumble_peak_owned_at");
+            void (*set_rumble_scale)(uint32_t) = (void (*)(uint32_t))
+                (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_rumble_scale");
+            if (set_rumble_scale) set_rumble_scale(game_input.rumble);
             /* A player2 preset gives the second user keys instead (#427),
              * so its pad never drives a controller as well. */
             if (!player2) {
@@ -3465,8 +3473,9 @@ int main(int argc, char **argv)
                         rumble_users[i] = player->user_id;
                         rumble_holds[i + 1] = (PwRumbleHold){0};
                     }
-                    int changed = rumble_peak_at ? rumble_peak_at(i + 1, &left, &right, &peak_left, &peak_right)
-                                                 : rumble_at(i + 1, &left, &right);
+                    int changed = rumble_owned_at ? rumble_owned_at(i + 1, 0, &left, &right, &peak_left, &peak_right)
+                                  : rumble_peak_at ? rumble_peak_at(i + 1, &left, &right, &peak_left, &peak_right)
+                                                   : rumble_at(i + 1, &left, &right);
                     int sent, vibrate = rumble_drive(player, &rumble_holds[i + 1], game_input.rumble, changed, left, right,
                                                      peak_left, peak_right, &sent);
                     if (sent && (!player_vibrations[i]++ || vibrate != PW_OK))

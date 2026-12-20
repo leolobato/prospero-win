@@ -933,3 +933,5 @@ wine/patches/1072-ntdll-read-in-a-read-only-view-whose-descriptor-is-not-kept.pa
 wine/patches/1073-ntdll-ps5-fill-read-only-file-views-on-demand.patch
 wine/patches/1074-winebus-ps5-log-why-a-usb-controller-is-skipped.patch
 wine/patches/1075-advapi32-use-the-registry-store-when-there-is-no-mount-manager.patch
+wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers.patch
+wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch

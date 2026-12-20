@@ -32,7 +32,7 @@ The game starts once the forwarded controllers are ready, so a game that
 looks for controllers only at start finds them; that wait shares the
 one-second limit for the emulated pads.
 
-The original reports go to HID, DirectInput and Raw Input. XInput-only games
+A HID device's original reports go to HID, DirectInput and Raw Input. XInput-only games
 cannot see them. Output, feature reports and force feedback are unsupported.
 Use a single joystick or gamepad HID interface with interrupt input. An
 interface that declares a boot mouse or keyboard is used when its report is a
@@ -49,6 +49,21 @@ read them as pads. The system reports an active driver on every HID device, a te
 radio included, so the driver alone excludes nothing. There is no reliable
 mapping from pad handles to USB identities: a third-party pad with a plain
 joystick layout that the system also reads can show up twice.
+
+### Xbox 360 controllers
+
+A wired Xbox 360 controller, and a guitar, drum kit or other device that
+works as one (USB interface class ff/5d/01, with no HID interface), is a
+game controller of its own: XInput reads it, and HID, DirectInput and Raw
+Input see it as an Xbox 360 controller, like the DualSense. It takes the
+highest free controller number (4, then 3 and 2), so the signed-in users'
+DualSenses keep theirs, and its ring lights that number. XInput reports its
+own vendor and product IDs and its subtype, so a game finds a guitar or a
+drum kit as one. The game's rumble reaches its motors at the profile's
+rumble strength; one with no output endpoint reports no force feedback. At
+most three are used. With PlayStation controllers
+(`WINE_PS5_PAD=dualshock4`) none is used, and the game's log says why.
+Wireless receivers and Xbox One and Series controllers are not supported.
 
 ## The DualSense
 

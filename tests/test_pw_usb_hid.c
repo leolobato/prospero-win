@@ -32,6 +32,7 @@ static atomic_int owned;
 static const uint8_t *cfg = config;
 static unsigned cfg_size = sizeof(config), report_size, iface = 1, ep = 0x82, mps = 32;
 static uint16_t device_vid, device_pid;
+static uint8_t device_class;
 static int protocol = 1, protocols;
 static int active(void *h, int i) { assert(h && i == (int)iface); return atomic_load(&owned); }
 static PwUsbSet set;
@@ -67,6 +68,7 @@ static int describe(void *dev, void *out)
     if (dev == &device && device_vid) {
         d[8] = device_vid; d[9] = device_vid >> 8; d[10] = device_pid; d[11] = device_pid >> 8;
     }
+    if (dev == &device) d[4] = d[5] = d[6] = device_class;
     if (reserved && dev == &other) { d[8] = 0x4c; d[9] = 5; }
     d[16] = serials;
     memcpy(out, d, sizeof(d));
@@ -396,7 +398,7 @@ static void use(const uint8_t *configuration, unsigned size, const uint8_t *repo
     cfg = configuration;
     cfg_size = size;
     report_size = length;
-    memcpy(descriptor, report, length);
+    if (length) memcpy(descriptor, report, length);
     device_vid = vid;
     device_pid = pid;
 }
@@ -540,6 +542,223 @@ static void test_reported(void)
     assert(!lists && inits == exits && opens == closes);
 }
 
+/* Output an Xbox 360 interface sent, in order. */
+static uint8_t sent[32][8];
+static atomic_int sends;
+static atomic_int out_status;
+static int xusb_transfer(void *h, uint8_t endpoint, uint8_t *data, int size, int *count, unsigned timeout)
+{
+    if (endpoint & 0x80) return interrupt(h, endpoint, data, size, count, timeout);
+    /* The result is settled before the send is counted, so a test that
+     * waits for the count and then changes it never changes this one. */
+    int result = atomic_load(&out_status);
+    int n = atomic_load(&sends);
+    assert(h != NULL && endpoint == 0x02 && (size == 8 || size == 3) && timeout > 50 && timeout <= 150 && n < 32);
+    memset(sent[n], 0, sizeof(sent[n]));
+    memcpy(sent[n], data, size);
+    *count = result ? 0 : size;
+    atomic_store(&sends, n + 1);
+    return result;
+}
+static void wait_sends(int n)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    while (atomic_load(&sends) < n) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        assert(now.tv_sec - start.tv_sec < 5);
+        sched_yield();
+    }
+}
+static void settle(void)
+{
+    struct timespec pause = { 0, 600 * 1000 * 1000 }; /* longer than every retry */
+    nanosleep(&pause, NULL);
+}
+
+static void test_xusb(void)
+{
+    /* A wired Xbox 360 controller (045e:028e): four vendor interfaces, the
+     * first the pad's (ff/5d/01) with its class descriptor (type 0x21,
+     * subtype 1 at offset 4), then audio, plug-in modules and security. */
+    static const uint8_t pad_config[] = {
+        0x09,0x02,0x99,0x00,0x04,0x01,0x00,0xa0,0xfa,
+        0x09,0x04,0x00,0x00,0x02,0xff,0x5d,0x01,0x00,
+        0x11,0x21,0x00,0x01,0x01,0x25,0x81,0x14,0x00,0x00,0x00,0x00,0x13,0x01,0x08,0x00,0x00,
+        0x07,0x05,0x81,0x03,0x20,0x00,0x04, 0x07,0x05,0x01,0x03,0x20,0x00,0x08,
+        0x09,0x04,0x01,0x00,0x04,0xff,0x5d,0x03,0x00,
+        0x1b,0x21,0x00,0x01,0x01,0x01,0x82,0x40,0x01,0x02,0x20,0x16,0x83,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x16,0x03,0x00,0x00,0x00,0x00,0x00,0x00,
+        0x07,0x05,0x82,0x03,0x20,0x00,0x02, 0x07,0x05,0x02,0x03,0x20,0x00,0x04,
+        0x07,0x05,0x83,0x03,0x20,0x00,0x40, 0x07,0x05,0x03,0x03,0x20,0x00,0x10,
+        0x09,0x04,0x02,0x00,0x01,0xff,0x5d,0x02,0x00, 0x09,0x21,0x00,0x01,0x01,0x22,0x84,0x07,0x00,
+        0x07,0x05,0x84,0x03,0x20,0x00,0x10,
+        0x09,0x04,0x03,0x00,0x00,0xff,0xfd,0x13,0x04, 0x06,0x41,0x00,0x01,0x01,0x03 };
+    /* The Stage Tour guitar in PC mode (3958:1000), as the reporter's probe
+     * shows it: one ff/5d/01 interface, IN 0x81 and OUT 0x02 of 64 bytes.
+     * Subtype 7, a guitar (alternate), stands in for its own. */
+    static const uint8_t guitar_config[] = {
+        9,2, 49,0, 1,1,0,0x80,50,
+        9,4,0,0,2,0xff,0x5d,0x01,0,
+        0x11,0x21,0x00,0x01,0x07,0x25,0x81,0x14,0,0,0,0,0x13,0x02,0x08,0,0,
+        7,5,0x81,3,64,0,1, 7,5,0x02,3,64,0,8 };
+    PwUsbHid hid;
+    PwUsbXusbState state;
+    uint8_t buf[PW_USB_PACKET_MAX];
+    int before = claims;
+
+    assert(sizeof(pad_config) == 0x99);
+    device_class = 0xff;
+    iface = 0;
+    use(pad_config, sizeof(pad_config), NULL, 0, 0x045e, 0x028e);
+    skips = 0;
+    assert(pw_usb_hid_open_all(&set, "045E:028E", record_skip) == 1 && !skips && claims == before + 1);
+    hid = set.devices[0];
+    assert(hid.xusb && hid.subtype == 1 && hid.interface_number == 0 && hid.endpoint == 0x81 &&
+           hid.out_endpoint == 0x01 && hid.packet_size == 32 && !hid.length);
+    pw_usb_set_close(&set);
+    /* auto picks it up as well, though its device class is the vendor's.
+     * (The other fake device answers with the same descriptors.) */
+    assert(pw_usb_hid_open_all(&set, "auto", record_skip) == 2 && set.devices[0].xusb && set.devices[1].xusb);
+    pw_usb_set_close(&set);
+
+    use(guitar_config, sizeof(guitar_config), NULL, 0, 0x3958, 0x1000);
+    ep = 0x81;
+    mps = 64;
+    assert(single(&hid, "3958:1000"));
+    assert(hid.xusb && hid.subtype == 7 && hid.out_endpoint == 0x02 && hid.packet_size == 64);
+    hid.interrupt = xusb_transfer;
+    /* A state report: A and up held, 0x0800 (no button) dropped, a full
+     * left trigger, the left stick hard left and up. */
+    const uint8_t report[20] = { 0,0x14, 0x01,0x18, 0xff,0x00, 0x00,0x80, 0xff,0x7f, 0x34,0x12, 0xcc,0xed };
+    memset(packet, 0, sizeof(packet));
+    memcpy(packet, report, sizeof(report));
+    got = 20;
+    assert(pw_usb_hid_read(&hid, buf) == 20 && !memcmp(buf, report, 20));
+    assert(pw_usb_xusb_state(buf, 20, &state));
+    assert(state.buttons == 0x1001 && state.left_trigger == 255 && !state.right_trigger &&
+           state.thumb_lx == -32768 && state.thumb_ly == 32767 && state.thumb_rx == 0x1234 && state.thumb_ry == -4660);
+    got = 19; /* cut short */
+    assert(!pw_usb_hid_read(&hid, buf));
+    unsigned unknown = hid.unknown_ids;
+    const uint8_t led_status[3] = { 1,3,6 }, rumble_status[3] = { 3,3,0 };
+    memcpy(packet, led_status, 3);
+    got = 3;
+    assert(!pw_usb_hid_read(&hid, buf));
+    memcpy(packet, rumble_status, 3);
+    assert(!pw_usb_hid_read(&hid, buf) && hid.unknown_ids == unknown + 2);
+    assert(!pw_usb_xusb_state(report, 19, NULL) && pw_usb_xusb_state(report, 32, NULL));
+
+    /* Output: the LED, then the newest rumble, and close stops the motors. */
+    atomic_store(&sends, 0);
+    pw_usb_xusb_led(&hid, 7);
+    wait_sends(1);
+    assert(!memcmp(sent[0], (uint8_t[]){ 1,3,7 }, 3));
+    pw_usb_xusb_rumble(&hid, 0x80, 0x40);
+    wait_sends(2);
+    assert(!memcmp(sent[1], (uint8_t[]){ 0,8,0,0x80,0x40,0,0,0 }, 8));
+    close_single(&hid);
+    assert(atomic_load(&sends) == 3 && !memcmp(sent[2], (uint8_t[]){ 0,8,0,0,0,0,0,0 }, 8) && !hid.writer);
+    /* A device that refuses output stays open; a refused message is tried
+     * again eight times in all, and idle motors need no stop. */
+    assert(single(&hid, "3958:1000"));
+    hid.interrupt = xusb_transfer;
+    atomic_store(&sends, 0);
+    atomic_store(&out_status, -1);
+    pw_usb_xusb_rumble(&hid, 1, 1);
+    wait_sends(8);
+    settle();
+    assert(atomic_load(&sends) == 8);
+    got = 20;
+    memcpy(packet, report, sizeof(report));
+    status = 0;
+    assert(pw_usb_hid_read(&hid, buf) == 20);
+    /* A refused stop is tried again until the device takes it. */
+    pw_usb_xusb_rumble(&hid, 0x60, 0);
+    wait_sends(9);
+    atomic_store(&out_status, 0);
+    wait_sends(10);
+    assert(!memcmp(sent[9], (uint8_t[]){ 0,8,0,0x60,0,0,0,0 }, 8));
+    atomic_store(&out_status, -1);
+    pw_usb_xusb_rumble(&hid, 0, 0);
+    wait_sends(11);
+    atomic_store(&out_status, 0);
+    wait_sends(12);
+    settle();
+    assert(!memcmp(sent[11], (uint8_t[]){ 0,8,0,0,0,0,0,0 }, 8));
+    close_single(&hid);
+    assert(atomic_load(&sends) == 12 && hid.unwritten == 10);
+    /* Once the system takes the device back, nothing more is sent, not
+     * even the stop at close. */
+    assert(single(&hid, "3958:1000"));
+    hid.interrupt = xusb_transfer;
+    got = 0; /* the reader idles */
+    atomic_store(&sends, 0);
+    assert(!pw_usb_hid_poll(&hid, buf));
+    pw_usb_xusb_rumble(&hid, 0x40, 0x40);
+    wait_sends(1);
+    int owner = atomic_load(&owned);
+    atomic_store(&owned, 2);
+    while (pw_usb_hid_poll(&hid, buf) >= 0) sched_yield();
+    assert(hid.revoked);
+    settle();
+    int taken = atomic_load(&sends);
+    pw_usb_xusb_rumble(&hid, 0x80, 0x80);
+    settle();
+    close_single(&hid);
+    assert(atomic_load(&sends) == taken);
+    atomic_store(&owned, owner);
+    /* Output without an OUT endpoint, or after close, goes nowhere. */
+    pw_usb_xusb_rumble(&hid, 9, 9);
+    assert(!hid.writer);
+
+    /* An OUT endpoint too small for the rumble message is not used. */
+    uint8_t cut[sizeof(guitar_config)];
+    memcpy(cut, guitar_config, sizeof(cut));
+    cut[46] = 4;
+    use(cut, sizeof(cut), NULL, 0, 0x3958, 0x1000);
+    assert(single(&hid, "3958:1000") && hid.xusb && !hid.out_endpoint);
+    close_single(&hid);
+    /* Nor is an endpoint address with reserved bits. */
+    cut[46] = 64;
+    cut[37] = 0x91;
+    use(cut, sizeof(cut), NULL, 0, 0x3958, 0x1000);
+    skips = 0;
+    assert(!pw_usb_hid_open_all(&set, "3958:1000", record_skip) && skips == 1 &&
+           !strcmp(skipped, "no Xbox 360 input endpoint"));
+    /* A bus that takes none (PlayStation controllers), or fewer than are
+     * plugged in, leaves the rest unclaimed. */
+    use(guitar_config, sizeof(guitar_config), NULL, 0, 0x3958, 0x1000);
+    before = claims;
+    skips = 0;
+    assert(!pw_usb_hid_open_with(&set, "3958:1000", record_skip, 0) && skips == 1 &&
+           !strcmp(skipped, "Xbox 360 controllers off") && claims == before);
+    assert(pw_usb_hid_open_with(&set, "auto", record_skip, 1) == 1 && skips == 2 &&
+           !strcmp(skipped, "Xbox 360 controller limit") && claims == before + 1);
+    pw_usb_set_close(&set);
+    /* Without an input endpoint there is nothing to read. */
+    memcpy(cut, guitar_config, sizeof(cut));
+    cut[37] = 0x01; /* the IN endpoint becomes a second OUT one */
+    use(cut, sizeof(cut), NULL, 0, 0x3958, 0x1000);
+    skips = 0;
+    assert(!pw_usb_hid_open_all(&set, "3958:1000", record_skip) && skips == 1 &&
+           !strcmp(skipped, "no Xbox 360 input endpoint"));
+    /* Not every vendor interface is an Xbox 360 one. */
+    cut[37] = 0x81;
+    cut[16] = 0x02; /* ff/5d/02 */
+    use(cut, sizeof(cut), NULL, 0, 0x3958, 0x1000);
+    assert(!pw_usb_hid_open_all(&set, "3958:1000", record_skip) && skips == 2 && !strcmp(skipped, "no HID interface"));
+    /* Sony's stay the system's, whatever their interfaces. */
+    use(guitar_config, sizeof(guitar_config), NULL, 0, 0x054c, 0x1000);
+    before = opens;
+    assert(!pw_usb_hid_open_all(&set, "054C:1000", record_skip) && skips == 3 &&
+           !strcmp(skipped, "reserved for system") && opens == before);
+    device_class = 0;
+    ep = 0x82;
+    mps = 32;
+    assert(!lists && inits == exits && opens == closes);
+}
+
 int main(void)
 {
     PwUsbHid hid;
@@ -594,6 +813,7 @@ int main(void)
     test_reader();
     test_set();
     test_reported();
+    test_xusb();
     puts("USB HID passed: selection, composite interfaces, descriptors, reports, cleanup");
     return 0;
 }

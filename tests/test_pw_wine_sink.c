@@ -623,6 +623,71 @@ int main(void)
     assert(pw_wine_pad_changes()==10);
     assert(pw_wine_pads_wanted()==0xfu);
     assert(!pw_wine_rumble_at(PW_WINE_PADS,&left,&right));
+    /* A driver's own controllers (a USB Xbox 360 guitar) take the highest
+     * free indexes, connected and idle at once, and keep them: the title
+     * cannot write over one. Controller 0 is never theirs. */
+    {
+        uint32_t changes=pw_wine_pad_changes();
+        uint8_t wake_drain[8];
+        PwWinePadInfo guitar={0x3958,0x1000,7,PW_WINE_PAD_INFO_NO_RUMBLE|0x80,{2,3}},info;
+        uint32_t peak_left,peak_right;
+        PwWinePad strum=second;strum.buttons=0x1000;strum.thumb_rx=-300;
+        while(read(fd,wake_drain,sizeof(wake_drain))>0){}
+        assert(!pw_wine_pad_info_at(3,&info) && !info.vid && !info.subtype && !pw_wine_pad_info_at(3,NULL));
+        pw_wine_set_pad_at(1,&second);   /* the title's second user */
+        changes=pw_wine_pad_changes();
+        while(read(fd,wake_drain,sizeof(wake_drain))>0){}
+        assert(pw_wine_attach_pad(&guitar)==3);
+        assert(pw_wine_pad_changes()==changes+1 && read(fd,wake_drain,sizeof(wake_drain))==1);
+        assert(pw_wine_pad_peek(3,&got) && got.connected && !got.buttons && !got.thumb_lx);
+        assert(pw_wine_pad_info_at(3,&info) && info.vid==0x3958 && info.pid==0x1000 && info.subtype==7 &&
+               info.flags==PW_WINE_PAD_INFO_NO_RUMBLE && !info.reserved[0] && !info.reserved[1]);
+        /* Its old rumble is not its own. */
+        assert(!pw_wine_rumble_at(3,&left,&right) && !left && !right);
+        pw_wine_set_attached_pad(3,&strum);
+        assert(pw_wine_pad_at(3,&got) && got.buttons==0x1000 && got.thumb_rx==-300);
+        pw_wine_set_pad_at(3,NULL);pw_wine_set_pad_at(3,&second);
+        assert(pw_wine_pad_peek(3,&got) && got.buttons==0x1000 && pw_wine_pad_changes()==changes+1);
+        /* The next takes 2; 1 is the title's user, so a third finds none. */
+        assert(pw_wine_attach_pad(NULL)==2 && pw_wine_pad_info_at(2,&info) && !info.subtype);
+        assert(pw_wine_attach_pad(&guitar)==-1);
+        pw_wine_set_attached_pad(1,&strum);   /* not attached: the title's */
+        assert(pw_wine_pad_peek(1,&got) && got.buttons==0x4000);
+        assert(!pw_wine_pad_info_at(1,&info) && !pw_wine_pad_info_at(0,&info) && !pw_wine_pad_info_at(PW_WINE_PADS,&info));
+        /* The game's rumble reaches the driver's reads. */
+        pw_wine_set_rumble_at(3,40000,20000);
+        assert(pw_wine_rumble_at(3,&left,&right)==1 && left==40000 && right==20000);
+        /* The title's own loop never takes an attached controller's rumble,
+         * nor the driver the rumble of the title's user. */
+        pw_wine_set_rumble_at(3,0,0);pw_wine_rumble_at(3,&left,&right);
+        pw_wine_set_rumble_at(3,30000,0);pw_wine_set_rumble_at(3,1000,0);
+        assert(!pw_wine_rumble_peak_owned_at(3,0,&left,&right,&peak_left,&peak_right) &&
+               !left && !right && !peak_left && !peak_right);
+        assert(pw_wine_rumble_peak_owned_at(3,1,&left,&right,&peak_left,&peak_right)==1 &&
+               left==1000 && !right && peak_left==30000);
+        pw_wine_set_rumble_at(1,2000,3000);
+        assert(!pw_wine_rumble_peak_owned_at(1,1,&left,&right,NULL,NULL) && !left && !right);
+        assert(pw_wine_rumble_peak_owned_at(1,0,&left,&right,NULL,NULL)==1 && left==2000 && right==3000);
+        assert(!pw_wine_rumble_peak_owned_at(PW_WINE_PADS,0,&left,&right,NULL,NULL) && !left);
+        pw_wine_set_rumble_at(1,0,0);pw_wine_rumble_at(1,&left,&right);
+        /* The game's Rumble strength, for a driver that sends rumble itself. */
+        assert(pw_wine_rumble_scale()==100);
+        pw_wine_set_rumble_scale(40);assert(pw_wine_rumble_scale()==40);
+        pw_wine_set_rumble_scale(250);assert(pw_wine_rumble_scale()==100);
+        /* Detached, the index reads disconnected and is the title's again. */
+        changes=pw_wine_pad_changes();
+        while(read(fd,wake_drain,sizeof(wake_drain))>0){}
+        pw_wine_detach_pad(3);
+        assert(!pw_wine_pad_peek(3,&got) && !pw_wine_pad_info_at(3,&info));
+        assert(pw_wine_pad_changes()==changes+1 && read(fd,wake_drain,sizeof(wake_drain))==1);
+        assert(!pw_wine_rumble_at(3,&left,&right) && !left);
+        pw_wine_detach_pad(3);pw_wine_detach_pad(PW_WINE_PADS);
+        assert(pw_wine_pad_changes()==changes+1);
+        pw_wine_set_attached_pad(3,&strum);assert(!pw_wine_pad_peek(3,&got));
+        pw_wine_set_pad_at(3,&second);assert(pw_wine_pad_peek(3,&got) && got.buttons==0x4000);
+        pw_wine_set_pad_at(3,NULL);
+        pw_wine_detach_pad(2);pw_wine_set_pad_at(1,NULL);
+    }
     test_display_release();
     test_menu();
     test_notify();

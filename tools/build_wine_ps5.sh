@@ -449,6 +449,8 @@ cp "$root/wine/ps5/input/pw_key_shared.h" "$tree/dlls/win32u/pw_key_shared.h" ||
     fail "cannot stage shared-input ABI"
 cp "$root/wine/ps5/input/pw_usb_hid.h" "$tree/dlls/winebus.sys/pw_usb_hid.h" ||
     fail "cannot stage USB HID interface"
+cp "$root/native/pw_rumble.h" "$tree/dlls/winebus.sys/pw_rumble.h" ||
+    fail "cannot stage rumble hold interface"
 
 cflags=${CFLAGS:--g -O2}
 # __FILE__ is also used in runtime diagnostics, so stripping debug sections
@@ -662,6 +664,8 @@ if [ "$prx_status" = 0 ]; then
         pw_wine_present pw_wine_next_input pw_wine_input_fd \
         pw_wine_set_pad pw_wine_rumble pw_wine_pad pw_wine_set_rumble pw_wine_set_menu pw_wine_menu pw_wine_pad_changes \
         pw_wine_set_pad_at pw_wine_rumble_at pw_wine_rumble_peak_at pw_wine_pad_at pw_wine_pad_peek pw_wine_set_rumble_at pw_wine_pads_wanted pw_wine_pads_ask pw_wine_pad_notify \
+        pw_wine_attach_pad pw_wine_set_attached_pad pw_wine_detach_pad pw_wine_pad_info_at \
+        pw_wine_rumble_peak_owned_at pw_wine_set_rumble_scale pw_wine_rumble_scale \
         pw_wine_set_dialog pw_wine_dialog \
         pw_wine_set_pad_extra pw_wine_pad_extra pw_wine_set_pad_extra_at pw_wine_pad_extra_at \
         pw_wine_set_audio_sink pw_wine_audio_available pw_wine_audio_output \
@@ -776,7 +780,11 @@ if [ "$prx_status" = 0 ]; then
     # controller through ntdll's dlsym, for the HID drivers the game hosts.
     "$sdk/bin/prospero-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC \
         -c "$root/wine/ps5/input/pw_usb_hid.c" -o "$prx/obj/pw_usb_hid.o" || fail "cannot compile pw_usb_hid.c"
-    link_prx winebus dlls/winebus.sys/winebus.so "$prx/obj/winebus_desc.o $prx/obj/pw_usb_hid.o" "$prx/ntdll.shared.elf"
+    # A USB Xbox 360 controller's rumble is held as the DualSense's is (patch 1076).
+    "$sdk/bin/prospero-clang" -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC \
+        -c "$root/native/pw_rumble.c" -o "$prx/obj/pw_rumble.o" || fail "cannot compile pw_rumble.c"
+    link_prx winebus dlls/winebus.sys/winebus.so "$prx/obj/winebus_desc.o $prx/obj/pw_usb_hid.o $prx/obj/pw_rumble.o" \
+        "$prx/ntdll.shared.elf"
     # nsiproxy's Unix side (patch 1003): the network interface tables iphlpapi
     # reads (GetAdaptersAddresses, GetIfTable), from the driver the game hosts.
     # The SDK's libc has no if_nameindex; pw_nsiproxy_libc builds it from
