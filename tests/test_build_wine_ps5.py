@@ -382,7 +382,7 @@ def check_patched_dlls_staged() -> None:
         patched |= set(re.findall(r'^\+\+\+ b/dlls/([^/]+)/', patch.read_text(errors='replace'), re.M))
     missing = sorted(patched - staged - set(NOT_PE_STAGED))
     assert not missing, f'patched modules not in PE_MODULES: {missing}'
-    assert {'colorcnv', 'resampledmo'} <= staged, staged
+    assert {'colorcnv', 'resampledmo', 'advapi32'} <= staged, staged
 
 
 def main() -> int:

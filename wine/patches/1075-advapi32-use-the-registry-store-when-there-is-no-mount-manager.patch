@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 20 Dec 2026 18:00:00 +0100
+Subject: [PATCH] advapi32: Use the registry store when there is no mount
+ manager.
+
+The host credential functions open the mount manager device to reach the
+host credential store. Where mountmgr.sys does not run, that open fails
+with ERROR_FILE_NOT_FOUND, and the callers accept only
+ERROR_NOT_SUPPORTED as "no host store": CredEnumerateW then fails for
+every filter, even when the registry store holds matching credentials,
+and CredReadW and CredWriteW fail for domain password credentials.
+
+Report a missing mount manager device (file or path not found) as
+ERROR_NOT_SUPPORTED, so the registry store is used on its own, as on a
+host without a credential store; any other failure to open it keeps its
+error. CredEnumerateW sizes its buffer and then fills it in a second
+pass: when the first pass found no host store, the second one no longer
+asks for host credentials it has no room for.
+---
+ dlls/advapi32/cred.c | 42 +++++++++++++++++++++++++++++++++---------
+ 1 file changed, 33 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/advapi32/cred.c b/dlls/advapi32/cred.c
+index dd8d7cec7c..78b6f4c7f1 100644
+--- a/dlls/advapi32/cred.c
++++ b/dlls/advapi32/cred.c
+@@ -292,10 +292,31 @@ static DWORD registry_write_credential(HKEY hkey, const CREDENTIALW *credential,
+                                     credential->CredentialBlobSize);
+     }
+     return ret;
+ }
+ 
++/* The host credential store is reached through the mount manager device. A
++ * prefix where mountmgr.sys does not run has no such device, and so no host
++ * store: report that as ERROR_NOT_SUPPORTED, which the callers already take
++ * to mean "use the registry store only", instead of failing every call.
++ * Any other failure to open the device keeps its own error. */
++static HANDLE open_mount_manager(void)
++{
++    HANDLE mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE,
++                              NULL, OPEN_EXISTING, 0, 0 );
++    DWORD err;
++
++    if (mgr != INVALID_HANDLE_VALUE) return mgr;
++    err = GetLastError();
++    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
++    {
++        WARN( "no mount manager, no host credential store\n" );
++        SetLastError( ERROR_NOT_SUPPORTED );
++    }
++    return INVALID_HANDLE_VALUE;
++}
++
+ static DWORD host_write_credential( const CREDENTIALW *credential, BOOL preserve_blob )
+ {
+     struct mountmgr_credential *cred;
+     HANDLE mgr;
+     DWORD size;
+@@ -311,12 +332,11 @@ static DWORD host_write_credential( const CREDENTIALW *credential, BOOL preserve
+     if (credential->AttributeCount)
+         FIXME( "custom attributes not supported\n" );
+ 
+     if (credential->CredentialBlobSize % sizeof(WCHAR)) return ERROR_NOT_SUPPORTED;
+ 
+-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
+-                       OPEN_EXISTING, 0, 0 );
++    mgr = open_mount_manager();
+     if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+ 
+     size = sizeof(*cred) + (lstrlenW( credential->TargetName ) + lstrlenW( credential->UserName ) + 2) * sizeof(WCHAR);
+     size += credential->CredentialBlobSize;
+     if (credential->Comment) size += (lstrlenW( credential->Comment ) + 1) * sizeof(WCHAR);
+@@ -751,12 +771,11 @@ static DWORD host_delete_credential( const WCHAR *targetname )
+     DWORD size, name_size = (lstrlenW( targetname ) + 1) * sizeof(WCHAR);
+     HANDLE mgr;
+     WCHAR *ptr;
+     BOOL ret;
+ 
+-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
+-                       OPEN_EXISTING, 0, 0 );
++    mgr = open_mount_manager();
+     if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+ 
+     size = sizeof(*cred) + name_size;
+     if (!(cred = malloc( size )))
+     {
+@@ -911,11 +930,11 @@ static DWORD host_enumerate_credentials( const WCHAR *filter, CREDENTIALW **cred
+     {
+         filter = L"";
+         filter_size = sizeof(L"");
+     }
+ 
+-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    mgr = open_mount_manager();
+     if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+ 
+     size = FIELD_OFFSET( struct mountmgr_credential_list, creds[CRED_LIST_COUNT] ) + filter_size + CRED_DATA_SIZE;
+     if (!(list = malloc( size )))
+     {
+@@ -1009,10 +1028,11 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+     LPWSTR target_name;
+     DWORD target_name_len;
+     DWORD len;
+     char *buffer;
+     BYTE key_data[KEY_SIZE];
++    BOOL host_store = TRUE;
+ 
+     TRACE("(%s, 0x%lx, %p, %p)\n", debugstr_w(Filter), Flags, Count, Credentials);
+ 
+     if (Flags)
+     {
+@@ -1057,11 +1077,16 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+     ret = registry_enumerate_credentials(hkeyMgr, Filter, target_name, target_name_len,
+                                          key_data, NULL, NULL, &len, Count);
+     if (ret == ERROR_SUCCESS)
+     {
+         ret = host_enumerate_credentials(Filter, NULL, NULL, &len, Count);
+-        if (ret == ERROR_NOT_SUPPORTED) ret = ERROR_SUCCESS;
++        if (ret == ERROR_NOT_SUPPORTED)
++        {
++            /* the buffer is sized without host credentials: don't add any below */
++            host_store = FALSE;
++            ret = ERROR_SUCCESS;
++        }
+     }
+     if (ret == ERROR_SUCCESS && *Count == 0)
+         ret = ERROR_NOT_FOUND;
+     if (ret != ERROR_SUCCESS)
+     {
+@@ -1080,11 +1105,11 @@ BOOL WINAPI CredEnumerateW(LPCWSTR Filter, DWORD Flags, DWORD *Count, PCREDENTIA
+         {
+             buffer += *Count * sizeof(PCREDENTIALW);
+             *Count = 0;
+             ret = registry_enumerate_credentials(hkeyMgr, Filter, target_name, target_name_len, key_data,
+                                                  *Credentials, &buffer, &len, Count);
+-            if (ret == ERROR_SUCCESS)
++            if (ret == ERROR_SUCCESS && host_store)
+             {
+                 ret = host_enumerate_credentials(Filter, *Credentials, buffer, &len, Count);
+                 if (ret == ERROR_NOT_SUPPORTED) ret = ERROR_SUCCESS;
+             }
+         }
+@@ -1163,12 +1188,11 @@ static DWORD host_read_credential( const WCHAR *targetname, CREDENTIALW **ret_cr
+     DWORD err = ERROR_OUTOFMEMORY, size_in, size_out, size_name = (lstrlenW( targetname ) + 1) * sizeof(WCHAR);
+     HANDLE mgr;
+     WCHAR *ptr;
+     BOOL ret;
+ 
+-    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL,
+-                       OPEN_EXISTING, 0, 0 );
++    mgr = open_mount_manager();
+     if (mgr == INVALID_HANDLE_VALUE) return GetLastError();
+ 
+     size_in = sizeof(*cred_in) + size_name;
+     if (!(cred_in = malloc( size_in )))
+     {
+-- 
+2.53.0
+
