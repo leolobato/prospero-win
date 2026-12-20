@@ -27,6 +27,7 @@ int __wine_ps5_munmap(void *address, size_t bytes);
 int __wine_ps5_mprotect(void *address, size_t bytes, int protection);
 int __wine_ps5_fill(void *address, size_t bytes, int protection, int (*read)(void *context, void *to, size_t bytes),
                     void *context);
+int __wine_ps5_fillable(void *address, size_t bytes);
 unsigned int __wine_ps5_memory_stats(uint64_t *out, unsigned int count);
 void __wine_ps5_memory_budget(unsigned long long *total, unsigned long long *available);
 
@@ -461,7 +462,9 @@ static void test_fill(void)
 
     assert(!sceKernelReserveVirtualRange((void **)&base, 8 * PAGE, 0x90, PAGE));
     __wine_ps5_dmem_region(base, 8 * PAGE);
+    assert(__wine_ps5_fillable(base, 8 * PAGE) && !__wine_ps5_fillable(base + 1, PAGE) && !__wine_ps5_fillable(base, 100));
     assert(__wine_ps5_fill(base + PAGE, 2 * PAGE, PROT_READ, fill_read, &value) == 1);
+    assert(!__wine_ps5_fillable(base + 4 * PAGE, 8 * PAGE));
     assert(used() == before + 2 && base[PAGE] == 0x6b && base[3 * PAGE - 1] == 0x6b);
     /* Read-only now, and nothing else is left mapped. */
     assert(!__wine_ps5_mprotect(base + PAGE, 2 * PAGE, PROT_READ | PROT_WRITE));
@@ -472,6 +475,7 @@ static void test_fill(void)
     assert(__wine_ps5_fill(base + 4 * PAGE, PAGE, PROT_READ, fill_read, &failing) == -3 && used() == before + 2);
     /* Outside a region the caller fills its own way. */
     assert(__wine_ps5_fill(space_for(1), PAGE, PROT_READ, fill_read, &value) == 0);
+    assert(!__wine_ps5_fillable(space_for(1), PAGE));
     assert(!__wine_ps5_munmap(base, 8 * PAGE) && used() == before);
 }
 

@@ -591,6 +591,16 @@ int __wine_ps5_mprotect(void *address, size_t bytes, int protection)
     return status ? -1 : 0;
 }
 
+/* ntdll: whether __wine_ps5_fill can fill these pages once they are reserved: page aligned, in one region. */
+int __wine_ps5_fillable(void *address, size_t bytes)
+{
+    const uintptr_t at = (uintptr_t)address;
+    size_t piece;
+
+    return state > 0 && bytes && !(at % PAGE) && !(bytes % PAGE) && pw_wine_dmem_split(&dmem, at, bytes, &piece) &&
+           piece == bytes;
+}
+
 /* ntdll: fill reserved pages of a region with what read writes there, at once. The memory is filled through a mapping
  * of its own elsewhere and only then mapped in, so no other thread sees the pages before they hold all of it. 1 when
  * filled; 0 when they aren't the module's, for the caller to fill its own way. When it fails the pages stay reserved,

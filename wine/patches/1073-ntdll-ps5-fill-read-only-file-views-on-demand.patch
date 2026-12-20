@@ -1,0 +1,734 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Sun, 20 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ntdll: Fill read-only file views on demand on PS5.
+
+Since patch 1072 a read-only view of a file whose descriptor the client
+may not keep is read in whole when it is mapped. Path of Exile 2 maps
+hundreds of archive files that way, 4 to 16 MiB each, and touches little
+of most of them: loading its first area kept about 4.8 GB of such copies
+and ran the 12 GiB direct memory pool out.
+
+Such a view is now reserved inaccessible, with no memory behind it, and
+read in 64 KiB at a time when a page of it is first touched. The fault
+handler opens the file again by the name the server has for its handle
+(a small cache of descriptors by name), reads the chunk into direct
+memory mapped elsewhere, and only then maps that memory at the chunk
+(__wine_ps5_fill in the console glue), so another thread never sees a
+chunk half read: it faults, waits for virtual_mutex and reads again.
+Only a view whose pages the glue can fill that way, page aligned in one
+of its regions, is filled on demand; another is read in when mapped, as
+before. mprotect keeps the chunks not read in yet inaccessible, and the
+host protection the glue gives a chunk is marked unknown so the next
+mprotect of it is never skipped. A read fault on a chunk another thread
+read in is retried only when its host page is meant to be readable; one
+kept inaccessible by a neighbouring page goes to the subpage code. A
+file's descriptor is closed with the last view of it, so a file replaced
+after that is read afresh. A system call that reads from user memory
+can't take the fault, so NtWriteFile reads the chunks of its buffer in
+first. Views mapped before the process can take page faults (the API set
+schema) are still read in when mapped.
+
+An open that finds every descriptor taken gives the cache back and is
+tried again, as are a failed map or read, for about a second 50 ms
+apart. A chunk that still can't be read in raises STATUS_IN_PAGE_ERROR
+with the failing step's status in ExceptionInformation[2], as Windows
+does for a file view whose read failed, and the title's log names the
+step, errno, address, offset and file, put together by hand and written
+with write() as the fault handler can't use stdio. The retries hold
+virtual_mutex, so other faults wait for up to a second. A view the table
+can't take is read in when mapped, as before. WINE_PS5_LAZY_FILE_VIEWS=0
+turns it off.
+
+With it Path of Exile 2 loads The Riverbank with 1.1 GB read in at most
+and 5.2 GB of direct memory in use, against 8.8 GB and a full pool
+before. Each chunk is a direct memory run of its own, so the glue's run
+table grows with them (20,800 runs after loading the area twice).
+---
+ dlls/ntdll/unix/file.c         |   6 +
+ dlls/ntdll/unix/server.c       |   3 +
+ dlls/ntdll/unix/unix_private.h |   4 +
+ dlls/ntdll/unix/virtual.c      | 555 ++++++++++++++++++++++++++++++++++++++++-
+ 4 files changed, 567 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index f75a508..2731b6b 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6586,6 +6586,9 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
+             }
+ 
+             /* async I/O doesn't make sense on regular files */
++#ifdef __PROSPERO__
++            virtual_lazy_prefault( buffer, length );
++#endif
+             while ((result = pwrite( unix_handle, buffer, length, off )) == -1)
+             {
+                 if (errno != EINTR)
+@@ -6620,6 +6623,9 @@ NTSTATUS WINAPI NtWriteFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, v
+         return status;
+     }
+ 
++#ifdef __PROSPERO__
++    virtual_lazy_prefault( buffer, length );
++#endif
+     for (;;)
+     {
+         result = write( unix_handle, (const char *)buffer + total, length - total );
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 75090a3..cc357ac 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -2476,6 +2476,9 @@ void server_init_process_done(void)
+      * send exceptions to the debugger before the create process event that
+      * is sent by init_process_done */
+     signal_init_process( data->teb );
++#ifdef __PROSPERO__
++    virtual_lazy_views_ready();
++#endif
+     init_teb_data( data );
+ 
+     /* Signal the parent process to continue */
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index acee28f..80dc3da 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -361,6 +361,10 @@ extern void *virtual_alloc_xol_loop_slot( void );
+ #endif
+ extern unsigned int virtual_locked_server_call( void *req_ptr );
+ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
++#ifdef __PROSPERO__
++extern void virtual_lazy_prefault( const void *addr, size_t size );
++extern void virtual_lazy_views_ready(void);
++#endif
+ extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
+ extern ssize_t virtual_locked_recvmsg( int fd, struct msghdr *hdr, int flags );
+ extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index bbdd21a..8148c7a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -191,6 +191,9 @@ extern int __wine_ps5_munmap( void *addr, size_t len );
+ extern int __wine_ps5_mprotect( void *addr, size_t len, int prot );
+ extern void __wine_ps5_dmem_region( void *base, size_t size );
+ extern int __wine_ps5_section_read( int fd, void *to, size_t size, off_t offset );
++extern int __wine_ps5_fill( void *addr, size_t size, int prot, int (*read)( void *context, void *to, size_t size ),
++                            void *context );
++extern int __wine_ps5_fillable( void *addr, size_t size );
+ #define host_mmap __wine_ps5_mmap
+ #define host_munmap __wine_ps5_munmap
+ #define host_mprotect __wine_ps5_mprotect
+@@ -216,7 +219,7 @@ static inline int counted_munmap( void *addr, size_t len )
+     return host_munmap( addr, len );
+ }
+ 
+-static inline int counted_mprotect( void *addr, size_t len, int prot )
++static inline int counted_mprotect_raw( void *addr, size_t len, int prot )
+ {
+     int ret;
+ 
+@@ -232,6 +235,12 @@ static inline int counted_mprotect( void *addr, size_t len, int prot )
+     return ret;
+ }
+ 
++#ifdef __PROSPERO__
++static int counted_mprotect( void *addr, size_t len, int prot );
++#else
++#define counted_mprotect counted_mprotect_raw
++#endif
++
+ /* The pages that fault most often, for the title's log: a fixed table kept
+  * by the space-saving rule (a new page takes the least counted entry and
+  * adds one to its count), so a storm of faults on one page stands out
+@@ -2284,9 +2293,484 @@ static void watch_alias_free_slot( void *alias );
+ 
+ static void watch_page_invalidate_range( const void *base, size_t size );
+ #endif
++#ifdef __PROSPERO__
++/* A read-only view of a file whose descriptor the client may not keep is filled
++ * on demand: a view mapped from the file would outlive the descriptor, which
++ * the console's kernel doesn't survive, and one read in whole when it's mapped
++ * costs its size in memory however little of it is read. Its pages stay
++ * inaccessible, with no memory behind them, until one is touched; the fault
++ * then reads that chunk from the file, opened again by the name the server has
++ * for it. The views are kept by base address, under virtual_mutex. */
++#define LAZY_CHUNK_SHIFT 16
++#define LAZY_CHUNK ((size_t)1 << LAZY_CHUNK_SHIFT)
++#define LAZY_FDS 8
++#define LAZY_NAME_MAX 1024
++
++struct lazy_view
++{
++    char              *base;
++    size_t             size;
++    unsigned long long offset;  /* of base in the file */
++    char              *name;    /* the file's Unix name */
++    unsigned int      *filled;  /* a bit for each chunk read in */
++    size_t             filled_bytes;
++};
++
++static struct lazy_view *lazy_views;
++static unsigned int lazy_count, lazy_capacity;
++static int lazy_state;  /* 0 not decided, 1 on, -1 off */
++static BOOL lazy_ready;  /* the fault handler is installed */
++static unsigned long long lazy_mapped, lazy_filled, lazy_filled_peak, lazy_fills, lazy_views_total, lazy_next_log;
++static unsigned int lazy_failures, lazy_recoveries;
++static unsigned long long lazy_retries;
++static NTSTATUS lazy_status;  /* why the last chunk could not be read in */
++
++/* Descriptors of the files chunks were last read from, by name. A fault can't
++ * allocate, so the names are copied into fixed buffers. */
++static struct { char name[LAZY_NAME_MAX]; int fd; unsigned int used; } lazy_fds[LAZY_FDS];
++static unsigned int lazy_fd_clock;
++
++static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear );
++
++/* Views mapped before the process can take page faults, the API set schema
++ * for one, are read in when mapped. */
++void virtual_lazy_views_ready(void)
++{
++    lazy_ready = TRUE;
++}
++
++static BOOL lazy_on(void)
++{
++    if (!lazy_ready) return FALSE;
++    if (!lazy_state)
++    {
++        const char *env = getenv( "WINE_PS5_LAZY_FILE_VIEWS" );
++        lazy_state = (env && !strcmp( env, "0" )) ? -1 : 1;
++        for (unsigned int i = 0; i < LAZY_FDS; i++) lazy_fds[i].fd = -1;
++        fprintf( stderr, "wine-ps5: read-only file views filled %s\n", lazy_state > 0 ? "on demand" : "when mapped" );
++    }
++    return lazy_state > 0;
++}
++
++/* The first view that ends above addr. */
++static unsigned int lazy_first_after( const char *addr )
++{
++    unsigned int low = 0, high = lazy_count;
++
++    while (low < high)
++    {
++        unsigned int mid = (low + high) / 2;
++        if (lazy_views[mid].base + lazy_views[mid].size <= addr) low = mid + 1; else high = mid;
++    }
++    return low;
++}
++
++static struct lazy_view *lazy_find( const void *addr )
++{
++    unsigned int i = lazy_first_after( addr );
++
++    if (i < lazy_count && lazy_views[i].base <= (const char *)addr) return &lazy_views[i];
++    return NULL;
++}
++
++static BOOL lazy_chunk_filled( const struct lazy_view *view, size_t chunk )
++{
++    return (view->filled[chunk / 32] >> (chunk % 32)) & 1;
++}
++
++static void lazy_log( const char *why )
++{
++    fprintf( stderr, "wine-ps5: file views on demand (%s): %u live, %llu MiB mapped, %llu MiB read in (peak %llu), "
++             "%llu chunks read, %llu views, %u failures, %u read at a later try, %llu faults read again\n", why, lazy_count,
++             lazy_mapped >> 20, lazy_filled >> 20, lazy_filled_peak >> 20, lazy_fills, lazy_views_total, lazy_failures,
++             lazy_recoveries, lazy_retries );
++}
++
++static BOOL lazy_add( void *base, size_t size, unsigned long long offset, char *name )
++{
++    size_t chunks = (size + LAZY_CHUNK - 1) >> LAZY_CHUNK_SHIFT;
++    unsigned int *filled, i;
++
++    if (lazy_count == lazy_capacity)
++    {
++        unsigned int capacity = lazy_capacity ? lazy_capacity * 2 : 256;
++        struct lazy_view *views = realloc( lazy_views, capacity * sizeof(*views) );
++
++        if (!views) return FALSE;
++        lazy_views = views;
++        lazy_capacity = capacity;
++    }
++    if (!(filled = calloc( (chunks + 31) / 32, sizeof(*filled) ))) return FALSE;
++    i = lazy_first_after( base );
++    memmove( &lazy_views[i + 1], &lazy_views[i], (lazy_count - i) * sizeof(*lazy_views) );
++    lazy_views[i].base = base;
++    lazy_views[i].size = size;
++    lazy_views[i].offset = offset;
++    lazy_views[i].name = name;
++    lazy_views[i].filled = filled;
++    lazy_views[i].filled_bytes = 0;
++    lazy_count++;
++    lazy_views_total++;
++    lazy_mapped += size;
++    if (lazy_mapped >= lazy_next_log)
++    {
++        lazy_log( "mapped" );
++        lazy_next_log = lazy_mapped + (512ull << 20);
++    }
++    return TRUE;
++}
++
++static void lazy_close_name( const char *name );
++
++static void lazy_remove( void *base )
++{
++    struct lazy_view *view;
++    unsigned int i, j;
++
++    if (!lazy_count || !(view = lazy_find( base )) || view->base != base) return;
++    i = view - lazy_views;
++    lazy_mapped -= view->size;
++    lazy_filled -= view->filled_bytes;
++    /* the file may be replaced once no view needs it: a later view opens it again */
++    for (j = 0; j < lazy_count; j++)
++        if (j != i && !strcmp( lazy_views[j].name, view->name )) break;
++    if (j == lazy_count) lazy_close_name( view->name );
++    free( view->name );
++    free( view->filled );
++    memmove( &lazy_views[i], &lazy_views[i + 1], (lazy_count - i - 1) * sizeof(*lazy_views) );
++    lazy_count--;
++    if (lazy_mapped + (1024ull << 20) < lazy_next_log) lazy_next_log = lazy_mapped + (512ull << 20);
++}
++
++/* mprotect, with the chunks not read in yet kept inaccessible. */
++static int counted_mprotect( void *addr, size_t len, int prot )
++{
++    char *start = addr, *end = start + len;
++    int ret = 0;
++
++    if (!lazy_count || prot == PROT_NONE) return counted_mprotect_raw( addr, len, prot );
++    while (start < end)
++    {
++        unsigned int i = lazy_first_after( start );
++        struct lazy_view *view = i < lazy_count ? &lazy_views[i] : NULL;
++        char *stop;
++
++        if (!view || view->base >= end) return ret | counted_mprotect_raw( start, end - start, prot );
++        if (view->base > start)
++        {
++            ret |= counted_mprotect_raw( start, view->base - start, prot );
++            start = view->base;
++        }
++        stop = min( end, view->base + ROUND_SIZE( 0, view->size, host_page_mask ));
++        while (start < stop)
++        {
++            size_t chunk = (start - view->base) >> LAZY_CHUNK_SHIFT;
++            BOOL filled = lazy_chunk_filled( view, chunk );
++            char *piece = start;
++
++            /* chunks in the same state, together */
++            do piece = view->base + ((chunk + 1) << LAZY_CHUNK_SHIFT);
++            while (piece < stop && lazy_chunk_filled( view, ++chunk ) == filled);
++            if (piece > stop) piece = stop;
++            ret |= counted_mprotect_raw( start, piece - start, filled ? prot : PROT_NONE );
++            start = piece;
++        }
++    }
++    return ret;
++}
++
++static void lazy_close_all(void)
++{
++    for (unsigned int i = 0; i < LAZY_FDS; i++)
++        if (lazy_fds[i].fd != -1) { close( lazy_fds[i].fd ); lazy_fds[i].fd = -1; }
++}
++
++static void lazy_close_name( const char *name )
++{
++    for (unsigned int i = 0; i < LAZY_FDS; i++)
++        if (lazy_fds[i].fd != -1 && !strcmp( lazy_fds[i].name, name )) { close( lazy_fds[i].fd ); lazy_fds[i].fd = -1; }
++}
++
++static void lazy_close( int fd )
++{
++    for (unsigned int i = 0; i < LAZY_FDS; i++)
++        if (lazy_fds[i].fd == fd) { close( fd ); lazy_fds[i].fd = -1; }
++}
++
++/* The file's descriptor from the cache, or opened, or -1 with errno set. */
++static int lazy_open( const char *name )
++{
++    unsigned int i, oldest = 0;
++    int fd, err;
++
++    for (i = 0; i < LAZY_FDS; i++)
++    {
++        if (lazy_fds[i].fd != -1 && !strcmp( lazy_fds[i].name, name ))
++        {
++            lazy_fds[i].used = ++lazy_fd_clock;
++            return lazy_fds[i].fd;
++        }
++        if (lazy_fds[i].used < lazy_fds[oldest].used) oldest = i;
++    }
++    if (strlen( name ) >= LAZY_NAME_MAX)
++    {
++        errno = ENAMETOOLONG;
++        return -1;
++    }
++    if (lazy_fds[oldest].fd != -1) close( lazy_fds[oldest].fd );
++    lazy_fds[oldest].fd = -1;
++    while ((fd = open( name, O_RDONLY | O_CLOEXEC )) == -1 && errno == EINTR);
++    if (fd == -1)
++    {
++        /* out of descriptors: give the cache back for the next try */
++        err = errno;
++        if (err == EMFILE || err == ENFILE) lazy_close_all();
++        errno = err;
++        return -1;
++    }
++    strcpy( lazy_fds[oldest].name, name );
++    lazy_fds[oldest].fd = fd;
++    lazy_fds[oldest].used = ++lazy_fd_clock;
++    return fd;
++}
++
++struct lazy_read
++{
++    int                fd;
++    int                error;  /* errno of a failed read */
++    unsigned long long offset;
++    size_t             size;
++};
++
++/* Read a chunk, with zeros past its end and past the end of the file. */
++static int lazy_read( void *context, void *to, size_t bytes )
++{
++    struct lazy_read *read = context;
++    size_t done = 0;
++
++    while (done < read->size)
++    {
++        ssize_t got = pread( read->fd, (char *)to + done, read->size - done, read->offset + done );
++
++        if (got > 0) done += got;
++        else if (!got) break;
++        else if (errno != EINTR)
++        {
++            read->error = errno;
++            return -1;
++        }
++    }
++    memset( (char *)to + done, 0, bytes - done );
++    return 0;
++}
++
++/* The steps of reading a chunk in, and what each failure tells the exception. */
++enum lazy_step { LAZY_DONE, LAZY_OPEN, LAZY_ALLOCATE, LAZY_MAP, LAZY_READ, LAZY_TABLE, LAZY_REGION };
++
++static const char * const lazy_step_names[] =
++{
++    "", "open", "direct memory allocation", "direct memory map", "read", "direct memory table", "direct memory region"
++};
++
++/* One try at reading the chunk at start in. */
++static enum lazy_step lazy_fill_once( struct lazy_view *view, char *start, size_t host_size,
++                                      struct lazy_read *source, int *err )
++{
++    int filled;
++
++    source->error = 0;
++    if ((source->fd = lazy_open( view->name )) == -1)
++    {
++        *err = errno;
++        return LAZY_OPEN;
++    }
++    filled = __wine_ps5_fill( start, host_size, PROT_READ, lazy_read, source );
++    if (filled > 0) return LAZY_DONE;
++    /* not reserved pages of a region any more */
++    if (!filled) return LAZY_REGION;
++    if (filled < -4) filled = -4;
++    *err = source->error;
++    if (filled == -3) lazy_close( source->fd );
++    return LAZY_ALLOCATE - 1 - filled;
++}
++
++/* A step that can work at a later try: descriptors and the file come back. */
++static BOOL lazy_may_retry( enum lazy_step step, int err )
++{
++    if (step == LAZY_OPEN) return err == EMFILE || err == ENFILE || err == EAGAIN;
++    return step == LAZY_MAP || step == LAZY_READ;
++}
++
++static NTSTATUS lazy_step_status( enum lazy_step step, int err )
++{
++    switch (step)
++    {
++    case LAZY_OPEN: return (err == EMFILE || err == ENFILE) ? STATUS_TOO_MANY_OPENED_FILES : STATUS_OBJECT_NAME_NOT_FOUND;
++    case LAZY_ALLOCATE: return STATUS_NO_MEMORY;
++    case LAZY_READ: return STATUS_DEVICE_DATA_ERROR;
++    default: return STATUS_CONFLICTING_ADDRESSES;
++    }
++}
++
++/* For the title's log, from the fault handler too: put together by hand and
++ * written with write(), as stdio may hold a lock the faulting thread wants. */
++static char *lazy_put( char *at, const char *end, const char *text )
++{
++    while (*text && at < end) *at++ = *text++;
++    return at;
++}
++
++static char *lazy_put_number( char *at, const char *end, unsigned long long value, unsigned int base )
++{
++    char digits[24];
++    unsigned int n = 0;
++
++    do digits[n++] = "0123456789abcdef"[value % base]; while ((value /= base) && n < sizeof(digits));
++    if (base == 16) at = lazy_put( at, end, "0x" );
++    while (n && at < end) *at++ = digits[--n];
++    return at;
++}
++
++static void lazy_trace( const struct lazy_view *view, const char *start, const char *what, unsigned int tries,
++                        enum lazy_step step, int err )
++{
++    char line[640], *at = line;
++    const char *end = line + sizeof(line) - 1;
++
++    at = lazy_put( at, end, "wine-ps5: file view chunk at " );
++    at = lazy_put_number( at, end, (ULONG_PTR)start, 16 );
++    at = lazy_put( at, end, " " );
++    at = lazy_put( at, end, what );
++    at = lazy_put( at, end, " at try " );
++    at = lazy_put_number( at, end, tries, 10 );
++    at = lazy_put( at, end, ": " );
++    at = lazy_put( at, end, lazy_step_names[step] );
++    at = lazy_put( at, end, " failed (errno " );
++    at = lazy_put_number( at, end, err, 10 );
++    at = lazy_put( at, end, "), offset " );
++    at = lazy_put_number( at, end, view->offset + (start - view->base), 16 );
++    at = lazy_put( at, end, " of " );
++    at = lazy_put( at, end, view->name );
++    *at++ = '\n';
++    (void)!write( 2, line, at - line );
++}
++
++/* Read in the chunk of view that holds addr. Called with virtual_mutex held,
++ * from the fault handler too: it doesn't allocate. The chunk's pages show
++ * nothing until they show all of it: another thread reading them meanwhile
++ * faults, and waits for the mutex. A step that can work later is tried again,
++ * for a second a 50 ms wait apart: an open can find every descriptor taken
++ * until the server gives some back. */
++#define LAZY_TRIES 21
++static NTSTATUS lazy_fill( struct lazy_view *view, const void *addr )
++{
++    size_t chunk = ((const char *)addr - view->base) >> LAZY_CHUNK_SHIFT;
++    char *start = view->base + (chunk << LAZY_CHUNK_SHIFT);
++    struct lazy_read source;
++    enum lazy_step step, first_step = LAZY_DONE;
++    unsigned int tries;
++    int err = 0, first_err = 0;
++    size_t host_size;
++
++    if (lazy_chunk_filled( view, chunk )) return STATUS_SUCCESS;
++    source.size = min( LAZY_CHUNK, view->size - (chunk << LAZY_CHUNK_SHIFT) );
++    source.offset = view->offset + (chunk << LAZY_CHUNK_SHIFT);
++    host_size = ROUND_SIZE( 0, source.size, host_page_mask );
++    for (tries = 1; (step = lazy_fill_once( view, start, host_size, &source, &err )); tries++)
++    {
++        if (tries == 1)
++        {
++            first_step = step;
++            first_err = err;
++        }
++        if (tries == LAZY_TRIES || !lazy_may_retry( step, err ))
++        {
++            lazy_failures++;
++            lazy_status = lazy_step_status( step, err );
++            lazy_trace( view, start, "not read in", tries, step, err );
++            return STATUS_IN_PAGE_ERROR;
++        }
++        if (tries > 1)
++        {
++            struct timespec wait = { 0, 50 * 1000 * 1000 };
++            nanosleep( &wait, NULL );
++        }
++    }
++    if (tries > 1 && ++lazy_recoveries <= 32)
++        lazy_trace( view, start, "read in", tries, first_step, first_err );
++    view->filled[chunk / 32] |= 1u << (chunk % 32);
++    view->filled_bytes += source.size;
++    lazy_filled += source.size;
++    if (lazy_filled > lazy_filled_peak) lazy_filled_peak = lazy_filled;
++    lazy_fills++;
++    /* the glue set the pages' protection: what they get next is never skipped as unchanged */
++    host_prot_record( start, host_size, 0 );
++    mprotect_range( start, host_size, 0, 0 );
++    return STATUS_SUCCESS;
++}
++
++/* For a system call about to read from the buffer: the kernel can't fault
++ * chunks in, so it would fail with EFAULT. */
++void virtual_lazy_prefault( const void *addr, size_t size )
++{
++    const char *ptr = addr, *end = ptr + size;
++    sigset_t sigset;
++
++    if (!lazy_count || !size || end < ptr) return;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    while (ptr < end)
++    {
++        struct lazy_view *view = lazy_find( ptr );
++        const char *next;
++
++        if (!view)
++        {
++            unsigned int i = lazy_first_after( ptr );
++            if (i >= lazy_count || lazy_views[i].base >= end) break;
++            ptr = lazy_views[i].base;
++            continue;
++        }
++        if ((get_page_vprot( ptr ) & (VPROT_COMMITTED | VPROT_READ)) == (VPROT_COMMITTED | VPROT_READ))
++            lazy_fill( view, ptr );
++        next = view->base + ((((ptr - view->base) >> LAZY_CHUNK_SHIFT) + 1) << LAZY_CHUNK_SHIFT);
++        ptr = next;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++}
++
++/* The section's file by its Unix name, or NULL. */
++static char *lazy_section_name( HANDLE handle )
++{
++    data_size_t size = 256;
++    unsigned int ret;
++    char *name;
++
++    for (;;)
++    {
++        if (!(name = malloc( size + 1 ))) return NULL;
++        SERVER_START_REQ( get_handle_unix_name )
++        {
++            req->handle = wine_server_obj_handle( handle );
++            wine_server_set_reply( req, name, size );
++            ret = wine_server_call( req );
++            size = reply->name_len;
++        }
++        SERVER_END_REQ;
++        if (!ret)
++        {
++            name[size] = 0;
++            if (name[0] == '/' && size < LAZY_NAME_MAX) return name;
++        }
++        free( name );
++        if (ret != STATUS_BUFFER_OVERFLOW) return NULL;
++    }
++}
++#endif
++
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
+ #ifdef __PROSPERO__
++    lazy_remove( view->base );
+     watch_page_invalidate_range( view->base, view->size );
+ #endif
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+@@ -4543,6 +5027,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+     struct file_view *view;
+     LARGE_INTEGER offset;
+     sigset_t sigset;
++#ifdef __PROSPERO__
++    char *lazy_name = NULL;
++#endif
+ 
+     switch(protect)
+     {
+@@ -4619,6 +5106,33 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     if ((res = server_get_unix_fd( handle, 0, &unix_handle, &needs_close, NULL, NULL ))) return res;
+ 
++#ifdef __PROSPERO__
++    /* read-only, of a file whose descriptor isn't kept: filled on demand */
++    if (needs_close && (vprot & (VPROT_COMMITTED | VPROT_READ)) == (VPROT_COMMITTED | VPROT_READ) &&
++        !(vprot & (VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC | VPROT_WRITEWATCH)) && lazy_on())
++        lazy_name = lazy_section_name( handle );
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++
++    res = map_view( &view, base, size, alloc_type, lazy_name ? vprot & ~VPROT_COMMITTED : vprot,
++                    limit_low, limit_high, 0 );
++    if (res) goto done;
++
++    TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
++    if (lazy_name)
++    {
++        /* reserved inaccessible: its pages are committed without memory behind them. Only
++         * where the glue can fill a chunk at once; elsewhere it is read in now. */
++        BOOL lazy = __wine_ps5_fillable( view->base, ROUND_SIZE( 0, size, host_page_mask )) &&
++                    lazy_add( view->base, size, offset.QuadPart, lazy_name );
++
++        if (lazy) lazy_name = NULL;
++        view->protect = vprot;
++        set_page_vprot( view->base, size, vprot );
++        res = lazy ? STATUS_SUCCESS : map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++    }
++    else res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++#else
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+     res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
+@@ -4626,6 +5140,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+     res = map_file_into_view( view, unix_handle, 0, size, offset.QuadPart, vprot, needs_close );
++#endif
+     if (res == STATUS_SUCCESS)
+     {
+         /* file mappings must always be accessible */
+@@ -4655,6 +5170,9 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (needs_close) server_put_unix_fd( unix_handle );
++#ifdef __PROSPERO__
++    free( lazy_name );
++#endif
+     return res;
+ }
+ 
+@@ -5825,6 +6343,41 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+     vprot = get_host_page_vprot( page );
+     vm_stat_add( VM_STAT_FAULTS, 1 );
+ 
++#ifdef __PROSPERO__
++    if (lazy_count && !(vprot & VPROT_GUARD))
++    {
++        struct lazy_view *lazy = lazy_find( addr );
++        BYTE page_vprot = get_page_vprot( addr );
++
++        if (lazy && (page_vprot & VPROT_COMMITTED) && (page_vprot & VPROT_READ))
++        {
++            if (!lazy_chunk_filled( lazy, ((char *)addr - lazy->base) >> LAZY_CHUNK_SHIFT ))
++            {
++                if ((ret = lazy_fill( lazy, addr )))
++                {
++                    /* the I/O status, as for a file view whose read failed on Windows */
++                    rec->NumberParameters = 3;
++                    rec->ExceptionInformation[2] = lazy_status;
++                }
++            }
++            else if (err == EXCEPTION_READ_FAULT &&
++                     ((subpage_fixes ? get_host_page_unix_prot( page, NULL, NULL, 0, 0 )
++                                     : get_unix_prot( get_host_page_vprot( page ))) & PROT_READ))
++            {
++                /* another thread read the chunk in while this one waited: read again. A page
++                 * kept inaccessible by a neighbour is the subpage code's, below. */
++                lazy_retries++;
++                ret = STATUS_SUCCESS;
++            }
++            if (!ret)
++            {
++                mutex_unlock( &virtual_mutex );
++                return ret;
++            }
++        }
++    }
++#endif
++
+ #ifdef __APPLE__
+     /* Rosetta on Apple Silicon misreports certain write faults as read faults. */
+     if (err == EXCEPTION_READ_FAULT && (get_unix_prot( vprot ) & PROT_READ))
+-- 
+2.43.0
+
