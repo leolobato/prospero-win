@@ -69,7 +69,14 @@ def main() -> int:
         "hw_watch_try_xol_loop",
         "hw_watch_range_overlaps",
         "virtual_watch_has_exec_page( (void *)RIP_sig(sigcontext) )",
-        "amd64_data->hw_exec_rf = !!(context->EFlags & 0x10000);",
+        "virtual_watch_copy_target(",
+        "virtual_watch_alias_span(",
+        "virtual_watch_code_readable_len( code, 15 )",
+        "decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )",
+        "hw_insn_done_in_handler( data, fault_rip, RIP_sig(sigcontext) )",
+        "data->hw_exec_step == fault_rip",
+        "amd64_data->hw_exec_rf = ((context->EFlags & 0x10000) && hw_exec_match_mask( amd64_data, context->Rip )) ? 1 : 0;",
+        "amd64_data->hw_exec_rf = ((context->EFlags & 0x10000) && hw_exec_match_mask( amd64_data, wow_frame->Eip )) ? 1 : 0;",
         "else munmap( alias, host_page_size );",
         "if (!(view->protect & SEC_IMAGE) && !is_view_valloc( view )) return;",
         "hit |= amd64_data->hw_watch_hit;",
@@ -84,6 +91,9 @@ def main() -> int:
     fn_modrm = extract_function(sig_src, "static int hw_x86_modrm_len_ext(")
     fn_insn = extract_function(sig_src, "static int hw_x86_simple_insn_len(")
     fn_overlap = extract_function(sig_src, "static BOOL hw_watch_range_overlaps(")
+    fn_exec_match = extract_function(sig_src, "static BYTE hw_exec_match_mask(")
+    fn_watch_range = extract_function(sig_src, "static BYTE hw_watch_match_mask_range(")
+    fn_ea = extract_function(sig_src, "static int hw_x86_modrm_ea(")
 
     cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
     assert cc, "Host C compiler not found"
@@ -93,12 +103,18 @@ def main() -> int:
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 
 typedef uint8_t BYTE;
 typedef uint64_t ULONG64;
+typedef uintptr_t ULONG_PTR;
+typedef size_t SIZE_T;
 typedef int BOOL;
 #define TRUE 1
 #define FALSE 0
+#define EXCEPTION_READ_FAULT 0
+#define EXCEPTION_WRITE_FAULT 1
+#define EXCEPTION_EXECUTE_FAULT 8
 
 struct amd64_thread_data
 {{
@@ -114,6 +130,12 @@ struct amd64_thread_data
 {fn_insn}
 
 {fn_overlap}
+
+{fn_exec_match}
+
+{fn_watch_range}
+
+{fn_ea}
 
 int main(void)
 {{
@@ -183,6 +205,46 @@ int main(void)
     assert(!hw_watch_range_overlaps(&t_disjoint, 0x01d52148ULL, 1024));
     assert(hw_watch_range_overlaps(&t_overlap, 0x01d52148ULL, 1024));
     assert(!hw_watch_range_overlaps(&t_disabled, 0x01d52148ULL, 1024));
+
+    /* 4. Exact-RIP execute-breakpoint matching (for EFLAGS.RF scoping) */
+    struct amd64_thread_data t_exec = {{ .dr0 = 0x00c83410ULL, .dr7 = 0x1ULL }};
+    assert(hw_exec_match_mask(&t_exec, 0x00c83410ULL) == 1);
+    assert(hw_exec_match_mask(&t_exec, 0x00fdb723ULL) == 0);
+    assert(hw_exec_match_mask(&t_exec, 0x00c83411ULL) == 0);
+
+    /* 5. Multi-byte range overlap watchpoint matching */
+    struct amd64_thread_data t_watch = {{ .dr0 = 0x0108dc18ULL, .dr1 = 0x0108dc20ULL, .dr7 = 0x001f0005ULL }};
+    /* Dr0: 4-byte R/W at 0x0108dc18..0x0108dc1b; Dr1: 1-byte W-only at 0x0108dc20 */
+    assert(hw_watch_match_mask_range(&t_watch, 0x0108dc16ULL, 4, EXCEPTION_READ_FAULT) == 1);
+    assert(hw_watch_match_mask_range(&t_watch, 0x0108dc1cULL, 4, EXCEPTION_READ_FAULT) == 0);
+    assert(hw_watch_match_mask_range(&t_watch, 0x0108dc1eULL, 4, EXCEPTION_READ_FAULT) == 0);
+    assert(hw_watch_match_mask_range(&t_watch, 0x0108dc1eULL, 4, EXCEPTION_WRITE_FAULT) == 2);
+
+    /* 6. Effective address of an emulated operand (a split access faults at the next page) */
+    ULONG64 regs[16] = {{ 0 }}, ea = 0;
+    regs[0] = 0x13ffeULL;              /* eax */
+    regs[3] = 0x1000ULL;               /* ebx */
+    regs[5] = 0x20000ULL;              /* ebp */
+    regs[12] = 0x7f0000000000ULL;      /* r12 */
+    const BYTE add_eax[] = {{ 0x00, 0x01 }};               /* add dword [eax], 1: modrm 00 */
+    assert(hw_x86_modrm_ea(add_eax, 0, 0, regs, &ea) == 1 && ea == 0x13ffeULL);
+    assert(ea != 0x14000ULL);  /* fault reported at the watched page start: not this operand */
+    const BYTE disp8_ebp[] = {{ 0x45, 0xfc }};             /* [ebp-4] */
+    assert(hw_x86_modrm_ea(disp8_ebp, 0, 0, regs, &ea) == 2 && ea == 0x1fffcULL);
+    const BYTE sib_scaled[] = {{ 0x04, 0x98 }};            /* [eax+ebx*4] */
+    assert(hw_x86_modrm_ea(sib_scaled, 0, 0, regs, &ea) == 2 && ea == 0x13ffeULL + 0x4000ULL);
+    const BYTE sib_nobase[] = {{ 0x04, 0x9d, 0x48, 0x21, 0xd5, 0x01 }}; /* [ebx*4+0x1d52148] */
+    assert(hw_x86_modrm_ea(sib_nobase, 0, 0, regs, &ea) == 6 && ea == 0x1d52148ULL + 0x4000ULL);
+    const BYTE abs32[] = {{ 0x05, 0x34, 0x2c, 0xd5, 0x01 }}; /* [0x01d52c34] in 32-bit code */
+    assert(hw_x86_modrm_ea(abs32, 0, 0, regs, &ea) == 5 && ea == 0x01d52c34ULL);
+    assert(hw_x86_modrm_ea(abs32, 0, 1, regs, &ea) == -2);   /* RIP-relative in 64-bit code */
+    const BYTE rex_b[] = {{ 0x04, 0x24 }};                 /* [rsp] with REX.B -> [r12] */
+    assert(hw_x86_modrm_ea(rex_b, 0x41, 1, regs, &ea) == 2 && ea == 0x7f0000000000ULL);
+    const BYTE wrap32[] = {{ 0x40, 0x80 }};                /* [eax-0x80] wraps in 32-bit code */
+    regs[0] = 0x10ULL;
+    assert(hw_x86_modrm_ea(wrap32, 0, 0, regs, &ea) == 2 && ea == 0xffffff90ULL);
+    const BYTE reg_operand[] = {{ 0xc0 }};
+    assert(hw_x86_modrm_ea(reg_operand, 0, 0, regs, &ea) == -1);
 
     printf("hw_breakpoints unit tests passed\\n");
     return 0;

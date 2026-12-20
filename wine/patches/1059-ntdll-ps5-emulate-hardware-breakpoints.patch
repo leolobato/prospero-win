@@ -13,14 +13,23 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
   RtlRaiseException preserves them across NtContinue/NtSetContextThread.
 - Guard watched host pages (16 KiB) with PROT_NONE / PROT_READ for data
   watchpoints and NX for execute breakpoints, tracking guest EFLAGS.RF
-  separately from FreeBSD's #PF RF bit.
+  separately from FreeBSD's #PF RF bit and scoping it strictly to the
+  exact resumed RIP.
 - Lazily reserve low-32-bit SHM_ANON alias and XOL pools only on first
   hardware-breakpoint use so processes with Dr7 == 0 reserve zero extra
   virtual address space.
 - Back eligible private/image data watchpoint pages with a cached
-  SHM_ANON MAP_SHARED alias so common instructions and hot
-  self-contained 32-bit loops execute without mprotect race windows or
-  modifying hashed .text pages.
+  SHM_ANON MAP_SHARED alias so common instructions (including string
+  moves/stores, locked/unlocked ALU ops, tests, pushes, and hot
+  self-contained 32-bit loops) execute without mprotect race windows or
+  modifying hashed .text pages, while skipping instruction decode when
+  RIP lies in execute-only host PRX code. An operand is emulated only
+  when it starts at the faulting address and every Wine page it touches
+  allows the access; the other operand of a string move or push is
+  accessed under the virtual lock.
+- Treat an instruction finished inside the fault handler as the end of
+  a one-shot RF skip and of a promoted breakpoint's step, so the next
+  execute breakpoint still fires and the int3 is put back.
 - Execute out-of-line (XOL) or promote hot owned execute-breakpoint
   pages after 512 faults while keeping ordinary execute faults untouched.
 
@@ -39,13 +48,17 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      char         debug_info[0x800]; /* debug_info structure */
      char         signal_stack[];    /* signal stack */
      /* char kernel_stack[] */
-@@ -346,6 +351,14 @@
+@@ -346,6 +351,18 @@
  extern SIZE_T virtual_host_page_size(void);
  extern NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, void *stack );
  extern BOOL virtual_subpage_step_done( struct thread_data *data );
 +#ifdef __PROSPERO__
 +extern BOOL virtual_watch_page_update( void *old_page, int old_rw, void *new_page, int new_rw );
 +extern void *virtual_watch_get_alias( const void *addr, ULONG_PTR err );
++extern SIZE_T virtual_watch_alias_span( const void *addr, ULONG_PTR err );
++extern BOOL virtual_watch_copy_target( const void *addr, SIZE_T sz, ULONG_PTR err, void *buf );
++extern BOOL virtual_watch_is_code_readable( const void *addr, SIZE_T sz );
++extern SIZE_T virtual_watch_code_readable_len( const void *addr, SIZE_T max );
 +extern BOOL virtual_watch_has_exec_page( const void *addr );
 +extern unsigned int virtual_watch_exec_step_inc( const void *addr );
 +extern void *virtual_alloc_xol_slot( void );
@@ -91,7 +104,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      {
          TRACE( "forcing exec permission on %p-%p\n", base, (char *)base + size - 1 );
          if (!mprotect( base, size, unix_prot | PROT_EXEC )) return 0;
-@@ -2440,6 +2455,346 @@
+@@ -2440,6 +2455,471 @@
   * because of such a neighbour are stepped over in virtual_handle_fault, until
   * they run hot beside an inaccessible page (subpage_hot).
   */
@@ -395,6 +408,131 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    return ret;
 +}
 +
++static int get_host_page_unix_prot( const void *addr, const char *start, const char *end, BYTE set, BYTE clear );
++
++static BOOL watch_vprot_allows( BYTE vprot, int need )
++{
++    return (get_unix_prot( vprot ) & need) && !(vprot & (VPROT_GUARD | VPROT_WRITEWATCH));
++}
++
++/* Number of bytes from addr, up to the end of its host page, that the alias of a watched page
++ * may serve for an access of kind err: every Wine page in that run must allow the access, so an
++ * emulated access never skips a guard page or a page the program can't touch. */
++SIZE_T virtual_watch_alias_span( const void *addr, ULONG_PTR err )
++{
++    const char *p = addr;
++    const char *page_end = (const char *)ROUND_ADDR( addr, host_page_mask ) + host_page_size;
++    int need = (err == EXCEPTION_WRITE_FAULT) ? PROT_WRITE : PROT_READ;
++    SIZE_T ret = 0;
++
++    if (err == EXCEPTION_EXECUTE_FAULT) return 0;
++    mutex_lock( &virtual_mutex );
++    if (find_view( addr, 1 ))
++    {
++        const char *q = p;
++        while (q < page_end && find_view( q, 1 ) && watch_vprot_allows( get_page_vprot( q ), need ))
++            q = (const char *)ROUND_ADDR( q, page_mask ) + page_size;
++        if (q > page_end) q = page_end;
++        if (q > p) ret = q - p;
++    }
++    mutex_unlock( &virtual_mutex );
++    return ret;
++}
++
++/* Copy sz bytes between buf and a second operand of an emulated instruction (the other side of a
++ * string move, or the stack slot of a push).  The access is done with virtual_mutex held, through
++ * the page's alias when it is watched, so no other thread can protect the page between the check
++ * and the access. err is EXCEPTION_READ_FAULT to read the operand into buf, EXCEPTION_WRITE_FAULT
++ * to write buf to it. */
++BOOL virtual_watch_copy_target( const void *addr, SIZE_T sz, ULONG_PTR err, void *buf )
++{
++    const char *page;
++    struct watch_page *wp;
++    int need;
++    char *ptr = NULL;
++
++    if (!sz || err == EXCEPTION_EXECUTE_FAULT) return FALSE;
++    if (((uintptr_t)addr & host_page_mask) + sz > host_page_size) return FALSE;
++    page = ROUND_ADDR( addr, host_page_mask );
++    need = (err == EXCEPTION_WRITE_FAULT) ? PROT_WRITE : PROT_READ;
++
++    mutex_lock( &virtual_mutex );
++    if (find_view( addr, sz ) &&
++        watch_vprot_allows( get_page_vprot( addr ), need ) &&
++        watch_vprot_allows( get_page_vprot( (const char *)addr + sz - 1 ), need ))
++    {
++        wp = find_watch_page( page );
++        if (wp && (wp->rw_refs || wp->w_refs))
++        {
++            if (wp->alias) ptr = wp->alias + ((uintptr_t)addr & host_page_mask);
++        }
++        else if (get_host_page_unix_prot( page, NULL, NULL, 0, 0 ) & need)
++            ptr = (char *)addr;
++    }
++    if (ptr)
++    {
++        if (err == EXCEPTION_WRITE_FAULT) memcpy( ptr, buf, sz );
++        else memcpy( buf, ptr, sz );
++    }
++    mutex_unlock( &virtual_mutex );
++    return ptr != NULL;
++}
++
++BOOL virtual_watch_is_code_readable( const void *addr, SIZE_T sz )
++{
++    const char *p = (const char *)addr;
++    const char *end;
++    BOOL ok = FALSE;
++
++    if (!p || !sz) return FALSE;
++    end = p + sz - 1;
++
++    mutex_lock( &virtual_mutex );
++    if (find_view( p, sz ))
++    {
++        BYTE v1 = get_page_vprot( p );
++        BYTE v2 = get_page_vprot( end );
++        if ((get_unix_prot( v1 ) & PROT_READ) && !(v1 & VPROT_GUARD) &&
++            (get_unix_prot( v2 ) & PROT_READ) && !(v2 & VPROT_GUARD) &&
++            (get_host_page_unix_prot( ROUND_ADDR( p, host_page_mask ), NULL, NULL, 0, 0 ) & PROT_READ) &&
++            (get_host_page_unix_prot( ROUND_ADDR( end, host_page_mask ), NULL, NULL, 0, 0 ) & PROT_READ))
++            ok = TRUE;
++    }
++    mutex_unlock( &virtual_mutex );
++    return ok;
++}
++
++/* How many bytes of instruction, up to max, can be read at addr: max when every host page the
++ * range touches is readable, else the bytes left on addr's host page (an instruction can't run on
++ * into a page the CPU can't fetch from for the same mapping), or 0 when addr itself can't be read
++ * (for example execute-only host PRX code). */
++SIZE_T virtual_watch_code_readable_len( const void *addr, SIZE_T max )
++{
++    const char *p = addr;
++    SIZE_T to_end, ret = 0;
++
++    if (!p || !max) return 0;
++    to_end = host_page_size - ((uintptr_t)p & host_page_mask);
++    mutex_lock( &virtual_mutex );
++    if (find_view( p, 1 ) && (get_unix_prot( get_page_vprot( p ) ) & PROT_READ) &&
++        !(get_page_vprot( p ) & VPROT_GUARD) &&
++        (get_host_page_unix_prot( ROUND_ADDR( p, host_page_mask ), NULL, NULL, 0, 0 ) & PROT_READ))
++    {
++        if (to_end >= max) ret = max;
++        else
++        {
++            const char *q = p + to_end;
++            ret = to_end;
++            if (find_view( q, 1 ) && (get_unix_prot( get_page_vprot( q ) ) & PROT_READ) &&
++                !(get_page_vprot( q ) & VPROT_GUARD) &&
++                (get_host_page_unix_prot( q, NULL, NULL, 0, 0 ) & PROT_READ))
++                ret = max;
++        }
++    }
++    mutex_unlock( &virtual_mutex );
++    return ret;
++}
++
 +void *virtual_alloc_xol_slot( void )
 +{
 +    unsigned int idx;
@@ -438,7 +576,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  static int get_host_page_unix_prot( const void *addr, const char *start, const char *end, BYTE set, BYTE clear )
  {
      const char *page = ROUND_ADDR( addr, host_page_mask );
-@@ -2449,19 +2804,24 @@
+@@ -2449,19 +2929,24 @@
      size_t i;
  
      prot = get_unix_prot( (get_host_page_vprot( addr ) & ~clear) | set );
@@ -475,7 +613,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      return prot ? prot : PROT_NONE;
  }
  
-@@ -4422,6 +4782,7 @@
+@@ -4422,6 +4907,7 @@
      size = (char *)address_space_start - (char *)0x10000;
      if (size && mmap_is_in_reserved_area( (void*)0x10000, size ) == 1)
          anon_mmap_fixed( (void *)0x10000, size, PROT_READ | PROT_WRITE, 0 );
@@ -483,7 +621,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  }
  
  
-@@ -5502,8 +5863,12 @@
+@@ -5502,8 +5988,12 @@
          }
          /* ignore fault if the host page is writable now: not only by the union of its
           * pages, which a read-only or inaccessible neighbour can keep from it */
@@ -498,7 +636,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          {
              if ((vprot & VPROT_WRITEWATCH) || is_write_watch_range( page, 1 ))
                  ret = STATUS_SUCCESS;
-@@ -5514,6 +5879,30 @@
+@@ -5514,6 +6004,30 @@
       * it is opened again for the same instruction. One instruction can also need two host
       * pages opened, as a movs that reads one and writes the other: the second is opened
       * beside the first, and the step closes both. */
@@ -545,7 +683,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  };
  
  C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
-@@ -711,6 +718,1237 @@
+@@ -711,6 +718,1675 @@
      return (struct amd64_thread_data *)get_teb_data( data )->cpu_data;
  }
  
@@ -684,6 +822,20 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    }
 +    pthread_mutex_unlock( &sw_exec_bp_mutex );
 +    return TRUE;
++}
++
++/* The instruction at fault_rip finished inside the fault handler (emulated through the alias, or
++ * run by a shadow loop) without the single-step trap that normally ends it: drop the one-shot RF
++ * skip, and put the int3 back if this was the instruction under a promoted execute breakpoint.
++ * Returns TRUE if TF was only set for that step. */
++static BOOL hw_insn_done_in_handler( struct thread_data *data, ULONG64 fault_rip, ULONG64 new_rip )
++{
++    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
++
++    if (new_rip == fault_rip) return FALSE;  /* rep string op: more iterations to run */
++    if (amd64_data) amd64_data->hw_exec_rf = 0;
++    if (data->hw_exec_step == fault_rip) return sw_exec_bp_step_done( data );
++    return FALSE;
 +}
 +
 +static void hw_bp_promote_exec_page( struct amd64_thread_data *amd64_data, ULONG64 fault_addr )
@@ -949,6 +1101,8 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    pthread_mutex_unlock( &hw_xol_loop_mutex );
 +
 +    fault_p = (const BYTE *)(uintptr_t)fault_rip;
++    /* the scan reads up to 64 bytes from fault_rip and the loop body up to 96 bytes before it */
++    if (!virtual_watch_is_code_readable( fault_p, 64 )) return FALSE;
 +    ilen = hw_x86_simple_insn_len( fault_p, &disp_off );
 +    if (ilen <= 0 || disp_off < 0) return FALSE;
 +    memcpy( &orig_disp, fault_p + disp_off, 4 );
@@ -975,6 +1129,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +        scan += ilen;
 +    }
 +    if (!loop_start) return FALSE;
++    if (!virtual_watch_is_code_readable( (const void *)(uintptr_t)loop_start, branch_end - loop_start )) return FALSE;
 +
 +    /* Verify entire [loop_start .. branch_end - 2) decodes cleanly with no control-flow and hits fault_rip */
 +    {
@@ -1281,13 +1436,13 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    return 2;
 +}
 +
-+static BYTE hw_watch_match_mask( struct amd64_thread_data *amd64_data, ULONG_PTR addr, ULONG_PTR err )
++static BYTE hw_watch_match_mask_range( struct amd64_thread_data *amd64_data, ULONG_PTR addr, SIZE_T sz, ULONG_PTR err )
 +{
 +    ULONG64 dr[4];
 +    BYTE mask = 0;
 +    unsigned int i;
 +
-+    if (!amd64_data || !(amd64_data->dr7 & 0xff)) return 0;
++    if (!amd64_data || !(amd64_data->dr7 & 0xff) || !sz) return 0;
 +    if (err == EXCEPTION_EXECUTE_FAULT) return 0;
 +    dr[0] = amd64_data->dr0;
 +    dr[1] = amd64_data->dr1;
@@ -1301,10 +1456,15 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +        if (mode == 1 && err != EXCEPTION_WRITE_FAULT) continue;
 +        len = hw_watch_len( amd64_data->dr7, i );
 +        base = dr[i] & ~(len - 1);
-+        if (addr >= base && addr < base + len)
++        if ((ULONG64)addr < base + len && (ULONG64)addr + sz > base)
 +            mask |= (BYTE)(1u << i);
 +    }
 +    return mask;
++}
++
++static BYTE hw_watch_match_mask( struct amd64_thread_data *amd64_data, ULONG_PTR addr, ULONG_PTR err )
++{
++    return hw_watch_match_mask_range( amd64_data, addr, 1, err );
 +}
 +
 +static unsigned long long *sigcontext_gpr_ptr( ucontext_t *sigcontext, unsigned int reg )
@@ -1329,6 +1489,29 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    case 15: return (unsigned long long *)&R15_sig(sigcontext);
 +    }
 +    return NULL;
++}
++
++static uint8_t hw_watch_read_gpr8( ucontext_t *sigcontext, unsigned int reg, BYTE rex )
++{
++    if (!rex && reg >= 4)
++        return (uint8_t)((*sigcontext_gpr_ptr( sigcontext, reg - 4 ) >> 8) & 0xff);
++    if (rex & 4) reg |= 8;
++    return (uint8_t)(*sigcontext_gpr_ptr( sigcontext, reg ) & 0xff);
++}
++
++static void hw_watch_write_gpr8( ucontext_t *sigcontext, unsigned int reg, BYTE rex, uint8_t val )
++{
++    unsigned long long *g;
++
++    if (!rex && reg >= 4)
++    {
++        g = sigcontext_gpr_ptr( sigcontext, reg - 4 );
++        *g = (*g & ~0xff00ULL) | ((uint64_t)val << 8);
++        return;
++    }
++    if (rex & 4) reg |= 8;
++    g = sigcontext_gpr_ptr( sigcontext, reg );
++    *g = (*g & ~0xffULL) | val;
 +}
 +
 +static int decode_modrm_len( const BYTE *p, unsigned int *reg_out )
@@ -1357,15 +1540,258 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    return len;
 +}
 +
-+/* Emulate common memory load/store/cmp/xor instructions through the always-mapped
-+ * shared alias of a watched host page so the watched page stays PROT_NONE and
-+ * never opens a race window to other threads. Returns TRUE on success. */
-+static BOOL hw_watch_emulate_via_alias( ucontext_t *sigcontext, ULONG_PTR addr, void *alias_addr, ULONG_PTR err )
++/* Effective address of a ModRM memory operand at p, from the guest registers in regs (RAX..R15).
++ * Returns the ModRM length and sets *ea_out, -2 for a RIP-relative operand (whose address needs the
++ * instruction length), or -1 for a register operand. 32-bit code wraps the address to 32 bits. */
++static int hw_x86_modrm_ea( const BYTE *p, BYTE rex, BOOL is_64, const ULONG64 *regs, ULONG64 *ea_out )
++{
++    BYTE modrm = p[0];
++    unsigned int mod = modrm >> 6;
++    unsigned int rm = modrm & 7;
++    ULONG64 ea = 0;
++    int32_t disp = 0;
++    const BYTE *d;
++    int len = 1;
++
++    if (mod == 3) return -1;
++    if (rm == 4)
++    {
++        BYTE sib = p[1];
++        unsigned int base = sib & 7;
++        unsigned int index = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
++        d = p + 2;
++        len = 2;
++        if (index != 4) ea += regs[index] << (sib >> 6);
++        if (mod == 0 && base == 5)
++        {
++            memcpy( &disp, d, 4 );
++            len += 4;
++        }
++        else ea += regs[base | ((rex & 1) ? 8 : 0)];
++    }
++    else
++    {
++        d = p + 1;
++        if (mod == 0 && rm == 5)
++        {
++            memcpy( &disp, d, 4 );
++            if (is_64) return -2;
++            len += 4;
++        }
++        else ea += regs[rm | ((rex & 1) ? 8 : 0)];
++    }
++    if (mod == 1) { disp = (int8_t)d[0]; len += 1; }
++    else if (mod == 2) { memcpy( &disp, d, 4 ); len += 4; }
++    ea += (ULONG64)(int64_t)disp;
++    *ea_out = is_64 ? ea : (uint32_t)ea;
++    return len;
++}
++
++/* decode_modrm_len() for an emulated access: also checks that the operand starts at the faulting
++ * address. A multi-byte access that starts on the page before a watched page faults at the watched
++ * page's first byte, not at its own start, and must not be emulated at the fault address. */
++static int decode_modrm_mem( ucontext_t *sigcontext, const BYTE *p, BYTE rex, BOOL is_64,
++                             ULONG_PTR addr, unsigned int *reg_out )
++{
++    ULONG64 regs[16], ea;
++    unsigned int i;
++    int len = decode_modrm_len( p, reg_out ), ea_len;
++
++    if (len < 0) return -1;
++    for (i = 0; i < 16; i++) regs[i] = *sigcontext_gpr_ptr( sigcontext, i );
++    ea_len = hw_x86_modrm_ea( p, rex, is_64, regs, &ea );
++    if (ea_len == -2)
++        /* RIP-relative: only a fault at the start of a host page can belong to an earlier operand */
++        return (addr & (virtual_host_page_size() - 1)) ? len : -1;
++    if (ea_len != len || ea != (ULONG64)addr) return -1;
++    return len;
++}
++
++static BOOL hw_watch_alu_mem( void *mem, uint64_t rhs, SIZE_T sz, unsigned int alu_op, BOOL has_lock, ULONG64 *fl_out )
++{
++    ULONG64 fl = 0;
++
++    if (sz == 1)
++    {
++        uint8_t v = (uint8_t)rhs;
++        switch (alu_op)
++        {
++        case 0:
++            if (has_lock) __asm__ __volatile__( "lock addb %b2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "addb %b2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            break;
++        case 1:
++            if (has_lock) __asm__ __volatile__( "lock orb %b2, (%1); pushfq; popq %0"  : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "orb %b2, (%1); pushfq; popq %0"       : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            break;
++        case 4:
++            if (has_lock) __asm__ __volatile__( "lock andb %b2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "andb %b2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            break;
++        case 5:
++            if (has_lock) __asm__ __volatile__( "lock subb %b2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "subb %b2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            break;
++        case 6:
++            if (has_lock) __asm__ __volatile__( "lock xorb %b2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "xorb %b2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "q"(v) : "memory", "cc" );
++            break;
++        case 7:
++            __asm__ __volatile__( "cmpb %b2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "q"(v) : "cc" );
++            break;
++        default:
++            return FALSE;
++        }
++    }
++    else if (sz == 4)
++    {
++        uint32_t v = (uint32_t)rhs;
++        switch (alu_op)
++        {
++        case 0:
++            if (has_lock) __asm__ __volatile__( "lock addl %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "addl %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 1:
++            if (has_lock) __asm__ __volatile__( "lock orl %2, (%1); pushfq; popq %0"  : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "orl %2, (%1); pushfq; popq %0"       : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 4:
++            if (has_lock) __asm__ __volatile__( "lock andl %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "andl %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 5:
++            if (has_lock) __asm__ __volatile__( "lock subl %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "subl %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 6:
++            if (has_lock) __asm__ __volatile__( "lock xorl %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "xorl %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 7:
++            __asm__ __volatile__( "cmpl %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "cc" );
++            break;
++        default:
++            return FALSE;
++        }
++    }
++    else if (sz == 8)
++    {
++        uint64_t v = rhs;
++        switch (alu_op)
++        {
++        case 0:
++            if (has_lock) __asm__ __volatile__( "lock addq %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "addq %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 1:
++            if (has_lock) __asm__ __volatile__( "lock orq %2, (%1); pushfq; popq %0"  : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "orq %2, (%1); pushfq; popq %0"       : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 4:
++            if (has_lock) __asm__ __volatile__( "lock andq %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "andq %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 5:
++            if (has_lock) __asm__ __volatile__( "lock subq %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "subq %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 6:
++            if (has_lock) __asm__ __volatile__( "lock xorq %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            else          __asm__ __volatile__( "xorq %2, (%1); pushfq; popq %0"      : "=r"(fl) : "r"(mem), "r"(v) : "memory", "cc" );
++            break;
++        case 7:
++            __asm__ __volatile__( "cmpq %2, (%1); pushfq; popq %0" : "=r"(fl) : "r"(mem), "r"(v) : "cc" );
++            break;
++        default:
++            return FALSE;
++        }
++    }
++    else return FALSE;
++
++    *fl_out = fl;
++    return TRUE;
++}
++
++static BOOL hw_watch_alu_reg( ucontext_t *sigcontext, unsigned int reg, BYTE rex,
++                              const void *mem, SIZE_T sz, unsigned int alu_op, ULONG64 *fl_out )
++{
++    ULONG64 fl = 0;
++
++    if (sz == 1)
++    {
++        uint8_t a = hw_watch_read_gpr8( sigcontext, reg, rex );
++        uint8_t b = *(const uint8_t *)mem;
++        switch (alu_op)
++        {
++        case 0: __asm__ __volatile__( "addb %b2, %b1; pushfq; popq %0" : "=r"(fl), "+q"(a) : "q"(b) : "cc" ); break;
++        case 1: __asm__ __volatile__( "orb %b2, %b1; pushfq; popq %0"  : "=r"(fl), "+q"(a) : "q"(b) : "cc" ); break;
++        case 4: __asm__ __volatile__( "andb %b2, %b1; pushfq; popq %0" : "=r"(fl), "+q"(a) : "q"(b) : "cc" ); break;
++        case 5: __asm__ __volatile__( "subb %b2, %b1; pushfq; popq %0" : "=r"(fl), "+q"(a) : "q"(b) : "cc" ); break;
++        case 6: __asm__ __volatile__( "xorb %b2, %b1; pushfq; popq %0" : "=r"(fl), "+q"(a) : "q"(b) : "cc" ); break;
++        case 7: __asm__ __volatile__( "cmpb %b2, %b1; pushfq; popq %0" : "=r"(fl) : "q"(a), "q"(b) : "cc" ); break;
++        default: return FALSE;
++        }
++        if (alu_op != 7) hw_watch_write_gpr8( sigcontext, reg, rex, a );
++    }
++    else if (sz == 4)
++    {
++        unsigned long long *gpr = sigcontext_gpr_ptr( sigcontext, (rex & 4) ? (reg | 8) : reg );
++        uint32_t a = (uint32_t)*gpr, b = *(const uint32_t *)mem;
++        switch (alu_op)
++        {
++        case 0: __asm__ __volatile__( "addl %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 1: __asm__ __volatile__( "orl %2, %1; pushfq; popq %0"  : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 4: __asm__ __volatile__( "andl %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 5: __asm__ __volatile__( "subl %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 6: __asm__ __volatile__( "xorl %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 7: __asm__ __volatile__( "cmpl %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(a), "r"(b) : "cc" ); break;
++        default: return FALSE;
++        }
++        if (alu_op != 7) *gpr = a;
++    }
++    else if (sz == 8)
++    {
++        unsigned long long *gpr = sigcontext_gpr_ptr( sigcontext, (rex & 4) ? (reg | 8) : reg );
++        uint64_t a = *gpr, b = *(const uint64_t *)mem;
++        switch (alu_op)
++        {
++        case 0: __asm__ __volatile__( "addq %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 1: __asm__ __volatile__( "orq %2, %1; pushfq; popq %0"  : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 4: __asm__ __volatile__( "andq %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 5: __asm__ __volatile__( "subq %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 6: __asm__ __volatile__( "xorq %2, %1; pushfq; popq %0" : "=r"(fl), "+r"(a) : "r"(b) : "cc" ); break;
++        case 7: __asm__ __volatile__( "cmpq %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(a), "r"(b) : "cc" ); break;
++        default: return FALSE;
++        }
++        if (alu_op != 7) *gpr = a;
++    }
++    else return FALSE;
++
++    *fl_out = fl;
++    return TRUE;
++}
++
++/* Emulate common memory load/store/ALU/string/stack instructions through the
++ * always-mapped shared alias of a watched host page so the watched page stays
++ * PROT_NONE and never opens a race window to other threads. Returns TRUE on success. */
++/* The 32-bit absolute address of a moffs operand is the faulting address */
++static BOOL hw_watch_moffs_is( const BYTE *p, ULONG_PTR addr )
++{
++    uint32_t moffs;
++    memcpy( &moffs, p, 4 );
++    return moffs == (uint32_t)addr;
++}
++
++static BOOL hw_watch_emulate_via_alias( struct amd64_thread_data *amd64_data, ucontext_t *sigcontext,
++                                        ULONG_PTR addr, void *alias_addr, ULONG_PTR err, BYTE *hit_out )
 +{
 +    const BYTE *code = (const BYTE *)(uintptr_t)RIP_sig(sigcontext);
-+    SIZE_T page_off = addr & (virtual_host_page_size() - 1);
-+    SIZE_T page_rem = virtual_host_page_size() - page_off;
++    BYTE code_buf[16];
++    SIZE_T code_len;
++    SIZE_T page_rem;
 +    BOOL is_64 = (CS_sig(sigcontext) == cs64_sel);
++    BOOL has_lock = FALSE, has_rep = FALSE, has_op16 = FALSE;
 +    BYTE rex = 0;
 +    unsigned int pos = 0, reg = 0;
 +    int mlen;
@@ -1373,25 +1799,127 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +    unsigned long long *gpr;
 +    const ULONG64 arith_mask = 0x8d5ULL; /* CF, PF, AF, ZF, SF, OF */
 +
-+    BOOL has_lock = FALSE;
-+    if (code[pos] == 0xf0)
++    *hit_out = 0;
++
++    /* RIP may lie in execute-only host PRX code, or end its page before an unreadable one */
++    if (!(code_len = virtual_watch_code_readable_len( code, 15 ))) return FALSE;
++    if (code_len < 15)
 +    {
-+        has_lock = TRUE;
-+        pos++;
++        memset( code_buf, 0xcc, sizeof(code_buf) );
++        memcpy( code_buf, code, code_len );
++        code = code_buf;
++    }
++    if (!(page_rem = virtual_watch_alias_span( (const void *)addr, err ))) return FALSE;
++
++    while (pos < 4)
++    {
++        BYTE b = code[pos];
++        if (b == 0xf0 && !has_lock) { has_lock = TRUE; pos++; }
++        else if (b == 0xf3 && !has_rep) { has_rep = TRUE; pos++; }
++        else if (b == 0x66 && !has_op16) { has_op16 = TRUE; pos++; }
++        else break;
 +    }
 +    if (is_64 && (code[pos] & 0xf0) == 0x40)
 +        rex = code[pos++];
 +
 +    op = code[pos++];
 +
++    /* [rep] movsb/movsw/movsd/movsq (A4, A5, 66 A5, REX.W A5) */
++    if ((op == 0xa4 || op == 0xa5) && !has_lock && !(op == 0xa4 && has_op16))
++    {
++        SIZE_T sz = (op == 0xa4) ? 1 : (rex & 8) ? 8 : has_op16 ? 2 : 4;
++        ULONG64 cnt = has_rep ? (is_64 ? RCX_sig(sigcontext) : (uint32_t)RCX_sig(sigcontext)) : 1;
++        ULONG64 src = is_64 ? RSI_sig(sigcontext) : (uint32_t)RSI_sig(sigcontext);
++        ULONG64 dst = is_64 ? RDI_sig(sigcontext) : (uint32_t)RDI_sig(sigcontext);
++        int64_t step = (EFL_sig(sigcontext) & 0x400) ? -(int64_t)sz : (int64_t)sz;
++        uint64_t val = 0;
++        BYTE extra_hit = 0;
++
++        if (!cnt)
++        {
++            RIP_sig(sigcontext) += pos;
++            return TRUE;
++        }
++        if (page_rem < sz) return FALSE;
++        if (err == EXCEPTION_READ_FAULT && src == (ULONG64)addr)
++        {
++            memcpy( &val, alias_addr, sz );
++            if (!virtual_watch_copy_target( (const void *)(uintptr_t)dst, sz, EXCEPTION_WRITE_FAULT, &val ))
++                return FALSE;
++            extra_hit = hw_watch_match_mask_range( amd64_data, (ULONG_PTR)dst, sz, EXCEPTION_WRITE_FAULT );
++        }
++        else if (err == EXCEPTION_WRITE_FAULT && dst == (ULONG64)addr)
++        {
++            if (!virtual_watch_copy_target( (const void *)(uintptr_t)src, sz, EXCEPTION_READ_FAULT, &val ))
++                return FALSE;
++            memcpy( alias_addr, &val, sz );
++            extra_hit = hw_watch_match_mask_range( amd64_data, (ULONG_PTR)src, sz, EXCEPTION_READ_FAULT );
++        }
++        else return FALSE;
++
++        src = (ULONG64)((int64_t)src + step);
++        dst = (ULONG64)((int64_t)dst + step);
++        RSI_sig(sigcontext) = is_64 ? src : (uint32_t)src;
++        RDI_sig(sigcontext) = is_64 ? dst : (uint32_t)dst;
++        if (has_rep)
++        {
++            cnt--;
++            RCX_sig(sigcontext) = is_64 ? cnt : (uint32_t)cnt;
++            if (!cnt) RIP_sig(sigcontext) += pos;
++        }
++        else
++        {
++            RIP_sig(sigcontext) += pos;
++        }
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err ) | extra_hit;
++        return TRUE;
++    }
++
++    /* [rep] stosb/stosw/stosd/stosq (AA, AB, 66 AB, REX.W AB) */
++    if ((op == 0xaa || op == 0xab) && !has_lock && err == EXCEPTION_WRITE_FAULT && !(op == 0xaa && has_op16))
++    {
++        SIZE_T sz = (op == 0xaa) ? 1 : (rex & 8) ? 8 : has_op16 ? 2 : 4;
++        ULONG64 cnt = has_rep ? (is_64 ? RCX_sig(sigcontext) : (uint32_t)RCX_sig(sigcontext)) : 1;
++        ULONG64 dst = is_64 ? RDI_sig(sigcontext) : (uint32_t)RDI_sig(sigcontext);
++        int64_t step = (EFL_sig(sigcontext) & 0x400) ? -(int64_t)sz : (int64_t)sz;
++
++        if (!cnt)
++        {
++            RIP_sig(sigcontext) += pos;
++            return TRUE;
++        }
++        if (page_rem < sz || dst != (ULONG64)addr) return FALSE;
++        if (sz == 1)      *(uint8_t *)alias_addr  = (uint8_t)RAX_sig(sigcontext);
++        else if (sz == 2) *(uint16_t *)alias_addr = (uint16_t)RAX_sig(sigcontext);
++        else if (sz == 4) *(uint32_t *)alias_addr = (uint32_t)RAX_sig(sigcontext);
++        else              *(uint64_t *)alias_addr = RAX_sig(sigcontext);
++
++        dst = (ULONG64)((int64_t)dst + step);
++        RDI_sig(sigcontext) = is_64 ? dst : (uint32_t)dst;
++        if (has_rep)
++        {
++            cnt--;
++            RCX_sig(sigcontext) = is_64 ? cnt : (uint32_t)cnt;
++            if (!cnt) RIP_sig(sigcontext) += pos;
++        }
++        else
++        {
++            RIP_sig(sigcontext) += pos;
++        }
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    if (has_rep) return FALSE;
++
 +    /* [lock] 0F B1 /r: cmpxchg [mem], r32/64 */
-+    if (op == 0x0f && code[pos] == 0xb1 && err == EXCEPTION_WRITE_FAULT)
++    if (op == 0x0f && code[pos] == 0xb1 && err == EXCEPTION_WRITE_FAULT && !has_op16)
 +    {
 +        SIZE_T sz = (rex & 8) ? 8 : 4;
 +        ULONG64 flags;
 +        pos++;
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
 +        if (rex & 4) reg |= 8;
 +        gpr = sigcontext_gpr_ptr( sigcontext, reg );
 +        if (sz == 8)
@@ -1410,15 +1938,50 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +        }
 +        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* [lock] 0F C1 /r: xadd [mem], r32/64 */
++    if (op == 0x0f && code[pos] == 0xc1 && err == EXCEPTION_WRITE_FAULT && !has_op16)
++    {
++        SIZE_T sz = (rex & 8) ? 8 : 4;
++        ULONG64 flags;
++        pos++;
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        if (rex & 4) reg |= 8;
++        gpr = sigcontext_gpr_ptr( sigcontext, reg );
++        if (sz == 8)
++        {
++            uint64_t val = *gpr;
++            if (has_lock)
++                __asm__ __volatile__( "lock xaddq %1, (%2); pushfq; popq %0" : "=r"(flags), "+r"(val) : "r"(alias_addr) : "memory", "cc" );
++            else
++                __asm__ __volatile__( "xaddq %1, (%2); pushfq; popq %0" : "=r"(flags), "+r"(val) : "r"(alias_addr) : "memory", "cc" );
++            *gpr = val;
++        }
++        else
++        {
++            uint32_t val = (uint32_t)*gpr;
++            if (has_lock)
++                __asm__ __volatile__( "lock xaddl %1, (%2); pushfq; popq %0" : "=r"(flags), "+r"(val) : "r"(alias_addr) : "memory", "cc" );
++            else
++                __asm__ __volatile__( "xaddl %1, (%2); pushfq; popq %0" : "=r"(flags), "+r"(val) : "r"(alias_addr) : "memory", "cc" );
++            *gpr = val;
++        }
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
++        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
 +    /* [lock] 87 /r: xchg [mem], r32/64 */
-+    if (op == 0x87 && err == EXCEPTION_WRITE_FAULT)
++    if (op == 0x87 && err == EXCEPTION_WRITE_FAULT && !has_op16)
 +    {
 +        SIZE_T sz = (rex & 8) ? 8 : 4;
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
 +        if (rex & 4) reg |= 8;
 +        gpr = sigcontext_gpr_ptr( sigcontext, reg );
 +        if (sz == 8)
@@ -1426,353 +1989,366 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +        else
 +            *gpr = __atomic_exchange_n( (uint32_t *)alias_addr, (uint32_t)*gpr, __ATOMIC_SEQ_CST );
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* [lock] 80 / 81 / 83: add/or/and/sub/xor/cmp [mem], imm */
++    if ((op == 0x80 || op == 0x81 || op == 0x83) && !has_op16)
++    {
++        SIZE_T sz = (op == 0x80) ? 1 : (rex & 8) ? 8 : 4;
++        unsigned int imm_len = (op == 0x81) ? 4 : 1;
++        uint64_t imm;
++        ULONG64 fl;
++
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        if (reg == 2 || reg == 3) return FALSE;
++        if (reg == 7)
++        {
++            if (err != EXCEPTION_READ_FAULT || has_lock) return FALSE;
++        }
++        else
++        {
++            if (err != EXCEPTION_WRITE_FAULT) return FALSE;
++        }
++        if (op == 0x80)
++            imm = code[pos + mlen];
++        else if (op == 0x83)
++            imm = (uint64_t)(int64_t)(int8_t)code[pos + mlen];
++        else
++        {
++            int32_t imm32;
++            memcpy( &imm32, code + pos + mlen, 4 );
++            imm = (uint64_t)(int64_t)imm32;
++        }
++        if (!hw_watch_alu_mem( alias_addr, imm, sz, reg, has_lock, &fl )) return FALSE;
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
++        RIP_sig(sigcontext) += pos + mlen + imm_len;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* [lock] 00..03, 08..0B, 20..23, 28..2B, 30..33, 38..3B: add/or/and/sub/xor/cmp */
++    if (op <= 0x3b && (op & 7) <= 3 && !has_op16)
++    {
++        unsigned int alu_op = op >> 3;
++        BOOL is_byte = ((op & 1) == 0);
++        BOOL dir_reg = ((op & 2) != 0);
++        SIZE_T sz = is_byte ? 1 : (rex & 8) ? 8 : 4;
++        ULONG64 fl;
++
++        if (alu_op == 2 || alu_op == 3) return FALSE;
++        if (dir_reg || alu_op == 7)
++        {
++            if (err != EXCEPTION_READ_FAULT || has_lock) return FALSE;
++        }
++        else
++        {
++            if (err != EXCEPTION_WRITE_FAULT) return FALSE;
++        }
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        if (dir_reg)
++        {
++            if (!hw_watch_alu_reg( sigcontext, reg, rex, alias_addr, sz, alu_op, &fl )) return FALSE;
++        }
++        else
++        {
++            uint64_t rhs = is_byte ? (uint64_t)hw_watch_read_gpr8( sigcontext, reg, rex )
++                                   : *sigcontext_gpr_ptr( sigcontext, (rex & 4) ? (reg | 8) : reg );
++            if (!hw_watch_alu_mem( alias_addr, rhs, sz, alu_op, has_lock, &fl )) return FALSE;
++        }
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
++        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* [lock] FE /0 /1 and FF /0 /1: inc/dec [mem] (preserve CF) */
++    if ((op == 0xfe || op == 0xff) && err == EXCEPTION_WRITE_FAULT && !has_op16)
++    {
++        SIZE_T sz = (op == 0xfe) ? 1 : (rex & 8) ? 8 : 4;
++        ULONG64 fl;
++        const ULONG64 inc_mask = 0x8d4ULL; /* PF, AF, ZF, SF, OF (not CF) */
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0 || (reg != 0 && reg != 1)) return FALSE;
++        if (sz == 1)
++        {
++            if (reg == 0)
++            {
++                if (has_lock) __asm__ __volatile__( "lock incb (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "incb (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++            else
++            {
++                if (has_lock) __asm__ __volatile__( "lock decb (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "decb (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++        }
++        else if (sz == 8)
++        {
++            if (reg == 0)
++            {
++                if (has_lock) __asm__ __volatile__( "lock incq (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "incq (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++            else
++            {
++                if (has_lock) __asm__ __volatile__( "lock decq (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "decq (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++        }
++        else
++        {
++            if (reg == 0)
++            {
++                if (has_lock) __asm__ __volatile__( "lock incl (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "incl (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++            else
++            {
++                if (has_lock) __asm__ __volatile__( "lock decl (%1); pushfq; popq %0" : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++                else          __asm__ __volatile__( "decl (%1); pushfq; popq %0"      : "=r"(fl) : "r"(alias_addr) : "memory", "cc" );
++            }
++        }
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~inc_mask) | (fl & inc_mask);
++        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
 +    if (has_lock) return FALSE;
 +
-+    /* 32-bit rep movsd reading from watched page (f3 a5, DF=0) */
-+    if (!is_64 && op == 0xf3 && code[pos] == 0xa5 && err == EXCEPTION_READ_FAULT &&
-+        !(EFL_sig(sigcontext) & 0x400) && page_rem >= 4)
++    /* FF /6: push dword/qword [mem] */
++    if (op == 0xff && err == EXCEPTION_READ_FAULT && !has_op16)
 +    {
-+        uint32_t cnt = (uint32_t)RCX_sig(sigcontext);
-+        uint32_t src = (uint32_t)RSI_sig(sigcontext);
-+        uint32_t dst = (uint32_t)RDI_sig(sigcontext);
-+        if (cnt > 0 && src == (uint32_t)addr)
-+        {
-+            *(uint32_t *)(uintptr_t)dst = *(const uint32_t *)alias_addr;
-+            RSI_sig(sigcontext) = (uint32_t)(src + 4);
-+            RDI_sig(sigcontext) = (uint32_t)(dst + 4);
-+            RCX_sig(sigcontext) = (uint32_t)(cnt - 1);
-+            if (cnt == 1) RIP_sig(sigcontext) += pos + 1;
-+            return TRUE;
-+        }
++        SIZE_T sz = is_64 ? 8 : 4;
++        ULONG64 new_sp;
++        uint64_t val = 0;
++
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0 || reg != 6) return FALSE;
++        new_sp = (is_64 ? RSP_sig(sigcontext) : (uint32_t)RSP_sig(sigcontext)) - sz;
++        memcpy( &val, alias_addr, sz );
++        if (!virtual_watch_copy_target( (const void *)(uintptr_t)new_sp, sz, EXCEPTION_WRITE_FAULT, &val ))
++            return FALSE;
++        RSP_sig(sigcontext) = is_64 ? new_sp : (uint32_t)new_sp;
++        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err ) |
++                   hw_watch_match_mask_range( amd64_data, (ULONG_PTR)new_sp, sz, EXCEPTION_WRITE_FAULT );
++        return TRUE;
 +    }
 +
-+    /* A2: mov [moffs32], al (32-bit) */
-+    if (!is_64 && op == 0xa2 && err == EXCEPTION_WRITE_FAULT)
++    /* 84 /r and 85 /r: test [mem], r8/r32/r64 */
++    if ((op == 0x84 || op == 0x85) && err == EXCEPTION_READ_FAULT && !has_op16)
++    {
++        SIZE_T sz = (op == 0x84) ? 1 : (rex & 8) ? 8 : 4;
++        ULONG64 fl;
++
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        if (sz == 1)
++        {
++            uint8_t val = *(const volatile uint8_t *)alias_addr;
++            uint8_t rval = hw_watch_read_gpr8( sigcontext, reg, rex );
++            __asm__ __volatile__( "testb %b2, %b1; pushfq; popq %0" : "=r"(fl) : "q"(val), "q"(rval) : "cc" );
++        }
++        else if (sz == 8)
++        {
++            uint64_t val = *(const uint64_t *)alias_addr;
++            uint64_t rval = *sigcontext_gpr_ptr( sigcontext, (rex & 4) ? (reg | 8) : reg );
++            __asm__ __volatile__( "testq %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(val), "r"(rval) : "cc" );
++        }
++        else
++        {
++            uint32_t val = *(const uint32_t *)alias_addr;
++            uint32_t rval = (uint32_t)*sigcontext_gpr_ptr( sigcontext, (rex & 4) ? (reg | 8) : reg );
++            __asm__ __volatile__( "testl %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(val), "r"(rval) : "cc" );
++        }
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
++        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* F6 /0 /1 and F7 /0 /1: test [mem], imm8/imm32 */
++    if ((op == 0xf6 || op == 0xf7) && err == EXCEPTION_READ_FAULT && !has_op16)
++    {
++        SIZE_T sz = (op == 0xf6) ? 1 : (rex & 8) ? 8 : 4;
++        unsigned int imm_len = (op == 0xf6) ? 1 : 4;
++        ULONG64 fl;
++
++        if (page_rem < sz) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0 || (reg != 0 && reg != 1)) return FALSE;
++        if (sz == 1)
++        {
++            BYTE val = *(const volatile BYTE *)alias_addr;
++            BYTE imm8 = code[pos + mlen];
++            __asm__ __volatile__( "testb %b2, %b1; pushfq; popq %0" : "=r"(fl) : "q"(val), "q"(imm8) : "cc" );
++        }
++        else if (sz == 8)
++        {
++            uint64_t val = *(const uint64_t *)alias_addr;
++            int32_t imm32;
++            uint64_t imm64;
++            memcpy( &imm32, code + pos + mlen, 4 );
++            imm64 = (uint64_t)(int64_t)imm32;
++            __asm__ __volatile__( "testq %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(val), "r"(imm64) : "cc" );
++        }
++        else
++        {
++            uint32_t val = *(const uint32_t *)alias_addr;
++            uint32_t imm32;
++            memcpy( &imm32, code + pos + mlen, 4 );
++            __asm__ __volatile__( "testl %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(val), "r"(imm32) : "cc" );
++        }
++        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
++        RIP_sig(sigcontext) += pos + mlen + imm_len;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
++        return TRUE;
++    }
++
++    /* 32-bit mov al/eax, [moffs32] and mov [moffs32], al/eax */
++    if (!is_64 && !has_op16 && op == 0xa0 && err == EXCEPTION_READ_FAULT && page_rem >= 1 &&
++        hw_watch_moffs_is( code + pos, addr ))
++    {
++        RAX_sig(sigcontext) = (RAX_sig(sigcontext) & ~0xffULL) | *(const volatile BYTE *)alias_addr;
++        RIP_sig(sigcontext) += pos + 4;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 1, err );
++        return TRUE;
++    }
++    if (!is_64 && !has_op16 && op == 0xa2 && err == EXCEPTION_WRITE_FAULT && page_rem >= 1 &&
++        hw_watch_moffs_is( code + pos, addr ))
 +    {
 +        *(volatile BYTE *)alias_addr = (BYTE)RAX_sig(sigcontext);
 +        RIP_sig(sigcontext) += pos + 4;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 1, err );
 +        return TRUE;
 +    }
-+
-+    /* 2B /r: sub r32/64, [mem] */
-+    if (op == 0x2b && err == EXCEPTION_READ_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 fl;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8)
-+        {
-+            uint64_t dst = *gpr, src = *(const uint64_t *)alias_addr;
-+            __asm__ __volatile__( "subq %2, %0; pushfq; popq %1" : "+r"(dst), "=r"(fl) : "r"(src) : "cc" );
-+            *gpr = dst;
-+        }
-+        else
-+        {
-+            uint32_t dst = (uint32_t)*gpr, src = *(const uint32_t *)alias_addr;
-+            __asm__ __volatile__( "subl %2, %0; pushfq; popq %1" : "+r"(dst), "=r"(fl) : "r"(src) : "cc" );
-+            *gpr = dst;
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* 39 /r: cmp [mem], r32/64 */
-+    if (op == 0x39 && err == EXCEPTION_READ_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 fl;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8)
-+        {
-+            uint64_t lhs = *(const uint64_t *)alias_addr, rhs = *gpr;
-+            __asm__ __volatile__( "cmpq %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(lhs), "r"(rhs) : "cc" );
-+        }
-+        else
-+        {
-+            uint32_t lhs = *(const uint32_t *)alias_addr, rhs = (uint32_t)*gpr;
-+            __asm__ __volatile__( "cmpl %2, %1; pushfq; popq %0" : "=r"(fl) : "r"(lhs), "r"(rhs) : "cc" );
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* 81 /1: or [mem], imm32 */
-+    if (op == 0x81 && err == EXCEPTION_WRITE_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 fl;
-+        int32_t imm;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || reg != 1) return FALSE;
-+        memcpy( &imm, code + pos + mlen, 4 );
-+        if (sz == 8)
-+        {
-+            uint64_t val = *(const uint64_t *)alias_addr;
-+            __asm__ __volatile__( "orq %2, %0; pushfq; popq %1" : "+r"(val), "=r"(fl) : "r"((uint64_t)(int64_t)imm) : "cc" );
-+            *(uint64_t *)alias_addr = val;
-+        }
-+        else
-+        {
-+            uint32_t val = *(const uint32_t *)alias_addr;
-+            __asm__ __volatile__( "orl %2, %0; pushfq; popq %1" : "+r"(val), "=r"(fl) : "r"((uint32_t)imm) : "cc" );
-+            *(uint32_t *)alias_addr = val;
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen + 4;
-+        return TRUE;
-+    }
-+
-+    /* FF /0 and FF /1: inc/dec [mem] (preserve CF) */
-+    if (op == 0xff && err == EXCEPTION_WRITE_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 fl;
-+        const ULONG64 inc_mask = 0x8d4ULL; /* PF, AF, ZF, SF, OF (not CF) */
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || (reg != 0 && reg != 1)) return FALSE;
-+        if (sz == 8)
-+        {
-+            uint64_t val = *(const uint64_t *)alias_addr;
-+            if (reg == 0) __asm__ __volatile__( "incq %0; pushfq; popq %1" : "+r"(val), "=r"(fl) :: "cc" );
-+            else          __asm__ __volatile__( "decq %0; pushfq; popq %1" : "+r"(val), "=r"(fl) :: "cc" );
-+            *(uint64_t *)alias_addr = val;
-+        }
-+        else
-+        {
-+            uint32_t val = *(const uint32_t *)alias_addr;
-+            if (reg == 0) __asm__ __volatile__( "incl %0; pushfq; popq %1" : "+r"(val), "=r"(fl) :: "cc" );
-+            else          __asm__ __volatile__( "decl %0; pushfq; popq %1" : "+r"(val), "=r"(fl) :: "cc" );
-+            *(uint32_t *)alias_addr = val;
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~inc_mask) | (fl & inc_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* C6 /0: mov byte ptr [mem], imm8 */
-+    if (op == 0xc6 && err == EXCEPTION_WRITE_FAULT)
-+    {
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || reg != 0) return FALSE;
-+        *(volatile BYTE *)alias_addr = code[pos + mlen];
-+        RIP_sig(sigcontext) += pos + mlen + 1;
-+        return TRUE;
-+    }
-+
-+    /* F6 /0: test byte ptr [mem], imm8 */
-+    if (op == 0xf6 && err == EXCEPTION_READ_FAULT)
-+    {
-+        BYTE val, imm8;
-+        ULONG64 fl;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || (reg != 0 && reg != 1)) return FALSE;
-+        val = *(const volatile BYTE *)alias_addr;
-+        imm8 = code[pos + mlen];
-+        __asm__ __volatile__( "testb %b2, %b1; pushfq; popq %0" : "=r"(fl) : "q"(val), "q"(imm8) : "cc" );
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (fl & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen + 1;
-+        return TRUE;
-+    }
-+
-+    /* 32-bit mov eax, [moffs32] / mov [moffs32], eax */
-+    if (!is_64 && op == 0xa1 && err == EXCEPTION_READ_FAULT && page_rem >= 4)
++    if (!is_64 && !has_op16 && op == 0xa1 && err == EXCEPTION_READ_FAULT && page_rem >= 4 &&
++        hw_watch_moffs_is( code + pos, addr ))
 +    {
 +        RAX_sig(sigcontext) = *(const uint32_t *)alias_addr;
 +        RIP_sig(sigcontext) += pos + 4;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 4, err );
 +        return TRUE;
 +    }
-+    if (!is_64 && op == 0xa3 && err == EXCEPTION_WRITE_FAULT && page_rem >= 4)
++    if (!is_64 && !has_op16 && op == 0xa3 && err == EXCEPTION_WRITE_FAULT && page_rem >= 4 &&
++        hw_watch_moffs_is( code + pos, addr ))
 +    {
 +        *(uint32_t *)alias_addr = (uint32_t)RAX_sig(sigcontext);
 +        RIP_sig(sigcontext) += pos + 4;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 4, err );
 +        return TRUE;
 +    }
 +
-+    /* 0F B6 /r (movzx r, byte) and 0F B7 /r (movzx r, word) */
-+    if (op == 0x0f && err == EXCEPTION_READ_FAULT && (code[pos] == 0xb6 || code[pos] == 0xb7))
++    /* 0F B6/B7/BE/BF /r: movzx/movsx r32/64, byte/word [mem] */
++    if (op == 0x0f && err == EXCEPTION_READ_FAULT && !has_op16 &&
++        (code[pos] == 0xb6 || code[pos] == 0xb7 || code[pos] == 0xbe || code[pos] == 0xbf))
 +    {
 +        BYTE op2 = code[pos++];
-+        SIZE_T sz = (op2 == 0xb6) ? 1 : 2;
++        SIZE_T sz = (op2 == 0xb6 || op2 == 0xbe) ? 1 : 2;
++        BOOL is_sx = (op2 == 0xbe || op2 == 0xbf);
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
 +        if (rex & 4) reg |= 8;
 +        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        *gpr = (sz == 1) ? *(const uint8_t *)alias_addr : *(const uint16_t *)alias_addr;
++        if (!is_sx)
++            *gpr = (sz == 1) ? *(const uint8_t *)alias_addr : *(const uint16_t *)alias_addr;
++        else if (rex & 8)
++            *gpr = (sz == 1) ? (uint64_t)(int64_t)*(const int8_t *)alias_addr : (uint64_t)(int64_t)*(const int16_t *)alias_addr;
++        else
++            *gpr = (sz == 1) ? (uint32_t)(int32_t)*(const int8_t *)alias_addr : (uint32_t)(int32_t)*(const int16_t *)alias_addr;
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
-+    /* 8B /r: mov r32/64, [mem] */
++    /* 8B /r: mov r16/32/64, [mem] */
 +    if (op == 0x8b && err == EXCEPTION_READ_FAULT)
 +    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
++        SIZE_T sz = (rex & 8) ? 8 : has_op16 ? 2 : 4;
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
 +        if (rex & 4) reg |= 8;
 +        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        *gpr = (sz == 8) ? *(const uint64_t *)alias_addr : *(const uint32_t *)alias_addr;
++        if (sz == 8)      *gpr = *(const uint64_t *)alias_addr;
++        else if (sz == 2) *gpr = (*gpr & ~0xffffULL) | *(const uint16_t *)alias_addr;
++        else              *gpr = *(const uint32_t *)alias_addr;
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
-+    /* 89 /r: mov [mem], r32/64 */
++    /* 89 /r: mov [mem], r16/32/64 */
 +    if (op == 0x89 && err == EXCEPTION_WRITE_FAULT)
 +    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
++        SIZE_T sz = (rex & 8) ? 8 : has_op16 ? 2 : 4;
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
 +        if (rex & 4) reg |= 8;
 +        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8) *(uint64_t *)alias_addr = *gpr;
-+        else *(uint32_t *)alias_addr = (uint32_t)*gpr;
++        if (sz == 8)      *(uint64_t *)alias_addr = *gpr;
++        else if (sz == 2) *(uint16_t *)alias_addr = (uint16_t)*gpr;
++        else              *(uint32_t *)alias_addr = (uint32_t)*gpr;
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
-+    /* 8A /r: mov r8, [mem] (low byte registers only when no REX) */
-+    if (op == 0x8a && err == EXCEPTION_READ_FAULT && page_rem >= 1)
++    /* 8A /r: mov r8, [mem] */
++    if (op == 0x8a && err == EXCEPTION_READ_FAULT && !has_op16 && page_rem >= 1)
 +    {
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (!rex && reg >= 4) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        *gpr = (*gpr & ~0xffULL) | *(const uint8_t *)alias_addr;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        hw_watch_write_gpr8( sigcontext, reg, rex, *(const uint8_t *)alias_addr );
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 1, err );
 +        return TRUE;
 +    }
 +
 +    /* 88 /r: mov [mem], r8 */
-+    if (op == 0x88 && err == EXCEPTION_WRITE_FAULT && page_rem >= 1)
++    if (op == 0x88 && err == EXCEPTION_WRITE_FAULT && !has_op16 && page_rem >= 1)
 +    {
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (!rex && reg >= 4) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        *(uint8_t *)alias_addr = (uint8_t)(*gpr & 0xff);
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0) return FALSE;
++        *(uint8_t *)alias_addr = hw_watch_read_gpr8( sigcontext, reg, rex );
 +        RIP_sig(sigcontext) += pos + mlen;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 1, err );
 +        return TRUE;
 +    }
 +
-+    /* 3B /r: cmp r32/64, [mem] */
-+    if (op == 0x3b && err == EXCEPTION_READ_FAULT)
++    /* C6 /0: mov byte ptr [mem], imm8 */
++    if (op == 0xc6 && err == EXCEPTION_WRITE_FAULT && !has_op16 && page_rem >= 1)
 +    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 flags;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8)
-+        {
-+            uint64_t a = *gpr, b = *(const uint64_t *)alias_addr;
-+            __asm__ __volatile__( "cmpq %2, %1; pushfq; popq %0" : "=r"(flags) : "r"(a), "r"(b) : "cc" );
-+        }
-+        else
-+        {
-+            uint32_t a = (uint32_t)*gpr, b = *(const uint32_t *)alias_addr;
-+            __asm__ __volatile__( "cmpl %2, %1; pushfq; popq %0" : "=r"(flags) : "r"(a), "r"(b) : "cc" );
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* 33 /r: xor r32/64, [mem] */
-+    if (op == 0x33 && err == EXCEPTION_READ_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 flags;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8)
-+        {
-+            uint64_t a = *gpr, b = *(const uint64_t *)alias_addr;
-+            __asm__ __volatile__( "xorq %2, %1; pushfq; popq %0" : "=r"(flags), "+r"(a) : "r"(b) : "cc" );
-+            *gpr = a;
-+        }
-+        else
-+        {
-+            uint32_t a = (uint32_t)*gpr, b = *(const uint32_t *)alias_addr;
-+            __asm__ __volatile__( "xorl %2, %1; pushfq; popq %0" : "=r"(flags), "+r"(a) : "r"(b) : "cc" );
-+            *gpr = a;
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* 03 /r: add r32/64, [mem] */
-+    if (op == 0x03 && err == EXCEPTION_READ_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 flags;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0) return FALSE;
-+        if (rex & 4) reg |= 8;
-+        gpr = sigcontext_gpr_ptr( sigcontext, reg );
-+        if (sz == 8)
-+        {
-+            uint64_t a = *gpr, b = *(const uint64_t *)alias_addr;
-+            __asm__ __volatile__( "addq %2, %1; pushfq; popq %0" : "=r"(flags), "+r"(a) : "r"(b) : "cc" );
-+            *gpr = a;
-+        }
-+        else
-+        {
-+            uint32_t a = (uint32_t)*gpr, b = *(const uint32_t *)alias_addr;
-+            __asm__ __volatile__( "addl %2, %1; pushfq; popq %0" : "=r"(flags), "+r"(a) : "r"(b) : "cc" );
-+            *gpr = a;
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
-+        RIP_sig(sigcontext) += pos + mlen;
-+        return TRUE;
-+    }
-+
-+    /* 83 /7: cmp dword/qword [mem], imm8 */
-+    if (op == 0x83 && err == EXCEPTION_READ_FAULT)
-+    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        ULONG64 flags;
-+        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || reg != 7) return FALSE;
-+        if (sz == 8)
-+        {
-+            uint64_t a = *(const uint64_t *)alias_addr;
-+            uint64_t b = (uint64_t)(int64_t)(int8_t)code[pos + mlen];
-+            __asm__ __volatile__( "cmpq %2, %1; pushfq; popq %0" : "=r"(flags) : "r"(a), "r"(b) : "cc" );
-+        }
-+        else
-+        {
-+            uint32_t a = *(const uint32_t *)alias_addr;
-+            uint32_t b = (uint32_t)(int32_t)(int8_t)code[pos + mlen];
-+            __asm__ __volatile__( "cmpl %2, %1; pushfq; popq %0" : "=r"(flags) : "r"(a), "r"(b) : "cc" );
-+        }
-+        EFL_sig(sigcontext) = (EFL_sig(sigcontext) & ~arith_mask) | (flags & arith_mask);
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0 || reg != 0) return FALSE;
++        *(volatile BYTE *)alias_addr = code[pos + mlen];
 +        RIP_sig(sigcontext) += pos + mlen + 1;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, 1, err );
 +        return TRUE;
 +    }
 +
-+    /* C7 /0: mov dword [mem], imm32 (or qword sign-extended) */
++    /* C7 /0: mov word/dword/qword [mem], imm16/32 */
 +    if (op == 0xc7 && err == EXCEPTION_WRITE_FAULT)
 +    {
-+        SIZE_T sz = (rex & 8) ? 8 : 4;
-+        uint32_t imm;
++        SIZE_T sz = (rex & 8) ? 8 : has_op16 ? 2 : 4;
++        unsigned int imm_len = (sz == 2) ? 2 : 4;
 +        if (page_rem < sz) return FALSE;
-+        if ((mlen = decode_modrm_len( code + pos, &reg )) < 0 || reg != 0) return FALSE;
-+        memcpy( &imm, code + pos + mlen, 4 );
-+        if (sz == 8) *(uint64_t *)alias_addr = (uint64_t)(int64_t)(int32_t)imm;
-+        else *(uint32_t *)alias_addr = imm;
-+        RIP_sig(sigcontext) += pos + mlen + 4;
++        if ((mlen = decode_modrm_mem( sigcontext, code + pos, rex, is_64, addr, &reg )) < 0 || reg != 0) return FALSE;
++        if (sz == 2)
++        {
++            uint16_t imm16;
++            memcpy( &imm16, code + pos + mlen, 2 );
++            *(uint16_t *)alias_addr = imm16;
++        }
++        else
++        {
++            uint32_t imm32;
++            memcpy( &imm32, code + pos + mlen, 4 );
++            if (sz == 8) *(uint64_t *)alias_addr = (uint64_t)(int64_t)(int32_t)imm32;
++            else         *(uint32_t *)alias_addr = imm32;
++        }
++        RIP_sig(sigcontext) += pos + mlen + imm_len;
++        *hit_out = hw_watch_match_mask_range( amd64_data, addr, sz, err );
 +        return TRUE;
 +    }
 +
@@ -1783,7 +2359,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  static unsigned int frame_size;
  static unsigned int xstate_size = sizeof(XSAVE_AREA_HEADER);
  static UINT64 xstate_extended_features;
-@@ -1305,8 +2543,16 @@
+@@ -1305,8 +2981,16 @@
          amd64_data->dr3 = context->Dr3;
          amd64_data->dr6 = context->Dr6;
          amd64_data->dr7 = context->Dr7;
@@ -1793,14 +2369,14 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      }
      set_sigcontext( context, sigcontext );
 +#ifdef __PROSPERO__
-+    if (amd64_data) amd64_data->hw_exec_rf = (context->EFlags & 0x10000) ? 1 : 0;
++    if (amd64_data) amd64_data->hw_exec_rf = ((context->EFlags & 0x10000) && hw_exec_match_mask( amd64_data, context->Rip )) ? 1 : 0;
 +    if (sw_exec_bp_prepare_step( data, context->Rip ))
 +        EFL_sig(sigcontext) |= 0x100;
 +#endif
      if (FPU_sig(sigcontext)) memcpy( FPU_sig(sigcontext), &context->FltSave, sizeof(context->FltSave) );
  #ifdef __PROSPERO__
      if (!resumed) pw_set_host_fs( data, sigcontext );
-@@ -1376,6 +2622,19 @@
+@@ -1376,6 +3060,19 @@
      }
      else flags &= ~CONTEXT_XSTATE;
  
@@ -1820,7 +2396,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      /* debug registers require a server call */
      if (self && (flags & CONTEXT_DEBUG_REGISTERS))
          self = (amd64_data->dr0 == context->Dr0 &&
-@@ -1384,6 +2643,7 @@
+@@ -1384,6 +3081,7 @@
                  amd64_data->dr3 == context->Dr3 &&
                  amd64_data->dr6 == context->Dr6 &&
                  amd64_data->dr7 == context->Dr7);
@@ -1828,7 +2404,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  
      if (!self)
      {
-@@ -1401,6 +2661,9 @@
+@@ -1401,6 +3099,9 @@
              amd64_data->dr3 = context->Dr3;
              amd64_data->dr6 = context->Dr6;
              amd64_data->dr7 = context->Dr7;
@@ -1838,7 +2414,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          }
      }
  
-@@ -1465,8 +2728,10 @@
+@@ -1465,8 +3166,10 @@
  
      if (self && !frame) return STATUS_ACCESS_DENIED;
  
@@ -1849,7 +2425,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  
      if (!self)
      {
-@@ -1578,6 +2843,18 @@
+@@ -1578,6 +3281,18 @@
              frame->restore_flags |= CONTEXT_XSTATE;
          }
      }
@@ -1868,7 +2444,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      /* update the cached version of the debug registers */
      if (needed_flags & CONTEXT_DEBUG_REGISTERS)
      {
-@@ -1588,6 +2865,7 @@
+@@ -1588,6 +3303,7 @@
          amd64_data->dr6 = context->Dr6;
          amd64_data->dr7 = context->Dr7;
      }
@@ -1876,7 +2452,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
      return STATUS_SUCCESS;
  }
-@@ -1609,6 +2887,18 @@
+@@ -1609,6 +3325,18 @@
      if (size != sizeof(I386_CONTEXT)) return STATUS_INFO_LENGTH_MISMATCH;
      if (self && !frame) return STATUS_ACCESS_DENIED;
  
@@ -1895,7 +2471,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      /* debug registers require a server call */
      if (self && (flags & CONTEXT_I386_DEBUG_REGISTERS))
          self = (amd64_data->dr0 == context->Dr0 &&
-@@ -1617,6 +2907,7 @@
+@@ -1617,6 +3345,7 @@
                  amd64_data->dr3 == context->Dr3 &&
                  amd64_data->dr6 == context->Dr6 &&
                  amd64_data->dr7 == context->Dr7);
@@ -1903,7 +2479,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  
      if (!self)
      {
-@@ -1630,6 +2921,9 @@
+@@ -1630,6 +3359,9 @@
              amd64_data->dr3 = context->Dr3;
              amd64_data->dr6 = context->Dr6;
              amd64_data->dr7 = context->Dr7;
@@ -1913,17 +2489,17 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          }
          if (!(flags & ~CONTEXT_I386_DEBUG_REGISTERS)) return ret;
      }
-@@ -1655,6 +2949,9 @@
+@@ -1655,6 +3387,9 @@
          wow_frame->EFlags = context->EFlags;
          wow_frame->SegCs  = context->SegCs;
          wow_frame->SegSs  = context->SegSs;
 +#ifdef __PROSPERO__
-+        amd64_data->hw_exec_rf = !!(context->EFlags & 0x10000);
++        amd64_data->hw_exec_rf = ((context->EFlags & 0x10000) && hw_exec_match_mask( amd64_data, wow_frame->Eip )) ? 1 : 0;
 +#endif
          cpu->Flags |= WOW64_CPURESERVED_FLAG_RESET_STATE;
      }
      if (flags & CONTEXT_I386_SEGMENTS)
-@@ -1716,8 +3013,10 @@
+@@ -1716,8 +3451,10 @@
  
      needed_flags = context->ContextFlags & ~CONTEXT_i386;
  
@@ -1934,7 +2510,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  
      if (!self)
      {
-@@ -1736,6 +3035,19 @@
+@@ -1736,6 +3473,19 @@
          if (!(needed_flags & ~CONTEXT_I386_DEBUG_REGISTERS)) return ret;
      }
  
@@ -1954,7 +2530,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
      if (!(wow_frame = get_cpu_area( data, IMAGE_FILE_MACHINE_I386 ))) return STATUS_INVALID_PARAMETER;
  
      if (needed_flags & CONTEXT_I386_INTEGER)
-@@ -2833,6 +4145,160 @@
+@@ -2833,6 +4583,165 @@
          rec.NumberParameters = 2;
          rec.ExceptionInformation[0] = (ERROR_sig(sigcontext) >> 1) & 0x09;
          rec.ExceptionInformation[1] = (ULONG_PTR)siginfo->si_addr;
@@ -2030,8 +2606,10 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +            void *alias_addr = virtual_watch_get_alias( (void *)rec.ExceptionInformation[1], rec.ExceptionInformation[0] );
 +            if (alias_addr)
 +            {
++                ULONG64 fault_rip = RIP_sig(sigcontext);
 +                if (hw_watch_try_xol_loop( amd64_thread_data( data ), sigcontext, rec.ExceptionInformation[1], alias_addr ))
 +                {
++                    if (hw_insn_done_in_handler( data, fault_rip, fault_rip + 1 )) EFL_sig(sigcontext) &= ~0x100;
 +                    if (virtual_subpage_step_done( data ))
 +                    {
 +                        struct amd64_thread_data *ad = amd64_thread_data( data );
@@ -2054,40 +2632,43 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +                    leave_handler( data, sigcontext );
 +                    return;
 +                }
-+                if (hw_watch_emulate_via_alias( sigcontext, rec.ExceptionInformation[1], alias_addr, rec.ExceptionInformation[0] ))
 +                {
 +                    struct amd64_thread_data *amd64_data = amd64_thread_data( data );
-+                    BYTE hit = hw_watch_match_mask( amd64_data, rec.ExceptionInformation[1], rec.ExceptionInformation[0] );
-+                    BYTE user_tf;
-+                    if (virtual_subpage_step_done( data ))
++                    BYTE hit = 0;
++                    if (hw_watch_emulate_via_alias( amd64_data, sigcontext, rec.ExceptionInformation[1], alias_addr, rec.ExceptionInformation[0], &hit ))
 +                    {
-+                        if (amd64_data)
++                        BYTE user_tf;
++                        if (hw_insn_done_in_handler( data, fault_rip, RIP_sig(sigcontext) )) EFL_sig(sigcontext) &= ~0x100;
++                        if (virtual_subpage_step_done( data ))
 +                        {
-+                            hit |= amd64_data->hw_watch_hit;
-+                            amd64_data->hw_watch_hit = 0;
-+                            user_tf = amd64_data->hw_watch_user_tf;
-+                            amd64_data->hw_watch_user_tf = 0;
++                            if (amd64_data)
++                            {
++                                hit |= amd64_data->hw_watch_hit;
++                                amd64_data->hw_watch_hit = 0;
++                                user_tf = amd64_data->hw_watch_user_tf;
++                                amd64_data->hw_watch_user_tf = 0;
++                            }
++                            else user_tf = 0;
++                            if (!user_tf) EFL_sig(sigcontext) &= ~0x100;
 +                        }
-+                        else user_tf = 0;
-+                        if (!user_tf) EFL_sig(sigcontext) &= ~0x100;
-+                    }
-+                    else
-+                    {
-+                        user_tf = (EFL_sig(sigcontext) & 0x100) ? 1 : 0;
-+                    }
-+                    if (hit || user_tf)
-+                    {
-+                        if (amd64_data) amd64_data->dr6 = 0xffff0ff0u | hit | (user_tf ? 0x4000u : 0u);
-+                        save_context( data, &context, sigcontext );
-+                        context.c.EFlags &= ~0x100;
-+                        rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
-+                        rec.ExceptionAddress = (void *)RIP_sig(sigcontext);
-+                        rec.NumberParameters = 0;
-+                        setup_raise_exception( data, sigcontext, &rec, &context );
++                        else
++                        {
++                            user_tf = (EFL_sig(sigcontext) & 0x100) ? 1 : 0;
++                        }
++                        if (hit || user_tf)
++                        {
++                            if (amd64_data) amd64_data->dr6 = 0xffff0ff0u | hit | (user_tf ? 0x4000u : 0u);
++                            save_context( data, &context, sigcontext );
++                            context.c.EFlags &= ~0x100;
++                            rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
++                            rec.ExceptionAddress = (void *)RIP_sig(sigcontext);
++                            rec.NumberParameters = 0;
++                            setup_raise_exception( data, sigcontext, &rec, &context );
++                            return;
++                        }
++                        leave_handler( data, sigcontext );
 +                        return;
 +                    }
-+                    leave_handler( data, sigcontext );
-+                    return;
 +                }
 +            }
 +        }
@@ -2115,7 +2696,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          if (!virtual_handle_fault( data, &rec, (void *)RSP_sig(sigcontext) ) ||
              check_invalid_gsbase( data, sigcontext ))
          {
-@@ -2841,6 +4307,7 @@
+@@ -2841,6 +4750,7 @@
              leave_handler( data, sigcontext );
              return;
          }
@@ -2123,11 +2704,14 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          if (rec.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
              rec.ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT)
          {
-@@ -2902,12 +4369,67 @@
+@@ -2902,12 +4812,71 @@
  
      if (handle_syscall_trap( data, sigcontext, siginfo )) return;
  
 +#ifdef __PROSPERO__
++    if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && data->hw_exec_step &&
++        (data->hw_xol_orig_rip || data->subpage_step[0]))
++        sw_exec_bp_step_done( data );
 +    if (TRAP_sig(sigcontext) == TRAP_x86_TRCTRAP && data->hw_xol_orig_rip)
 +    {
 +        struct amd64_thread_data *amd64_data = amd64_thread_data( data );
@@ -2163,6 +2747,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
 +        {
 +            amd64_data->hw_watch_hit = 0;
 +            amd64_data->hw_watch_user_tf = 0;
++            amd64_data->hw_exec_rf = 0;
 +        }
 +        EFL_sig(sigcontext) &= ~(0x100 | 0x10000);
 +        if (hit || user_tf)
@@ -2191,7 +2776,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
  
      save_context( data, &context, sigcontext );
  
-@@ -2931,6 +4453,65 @@
+@@ -2931,6 +4900,65 @@
          break;
      case TRAP_x86_BPTFLT:
          rec.ExceptionAddress = (char *)rec.ExceptionAddress - 1;  /* back up over the int3 instruction */
@@ -2257,7 +2842,7 @@ Emulate Dr0-Dr7 in ntdll's Unix library:
          /* fall through */
      default:
          rec.ExceptionCode = EXCEPTION_BREAKPOINT;
-@@ -3288,6 +4869,9 @@
+@@ -3288,6 +5316,9 @@
  
  #ifndef __PROSPERO__
      if (teb->WowTebOffset && !fs32_sel) ldt_free_entry( thread_data->fs );
