@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 25 Dec 2026 19:20:00 +0800
+Subject: [PATCH] ntdll: Split unquoted exec-chain command lines past spaces on PS5.
+
+When a game calls CreateProcessW(NULL, L"C:\\Program Files (x86)\\...\\game.exe -arg"),
+the command line is unquoted and contains spaces. Patch 0994 split an unquoted
+CommandLine at the first space or tab, cutting the program path off at
+"C:\\Program" and recording the rest of the path as arguments (for example,
+DELTARUNE's chapter picker in GameMaker).
+
+NtCreateUserProcess has already resolved params->ImagePathName before calling
+ps5_exec_chain. Match the start of an unquoted CommandLine against the
+resolved image path (or its file name), case-insensitively with '/' and '\\'
+treated alike and requiring a space, tab or end-of-string boundary, before
+falling back to the first space or tab. Quoted command lines keep the
+existing rule.
+---
+ dlls/ntdll/unix/process.c | 67 +++++++++++++++++++++++++++++----
+ 1 file changed, 58 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 24e503b..9e1b6c4 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -831,6 +831,61 @@ static BOOL ps5_chain_crash_reporter( const WCHAR *image, DWORD len )
+     return FALSE;
+ }
+ 
++static BOOL ps5_chain_sep_match( WCHAR a, WCHAR b )
++{
++    if (a == '/') a = '\\';
++    if (b == '/') b = '\\';
++    return towlower( a ) == towlower( b );
++}
++
++static BOOL ps5_chain_prefix_match( const WCHAR *args, DWORD args_len,
++                                    const WCHAR *prefix, DWORD prefix_len )
++{
++    DWORD j;
++
++    if (!prefix || !prefix_len || args_len < prefix_len) return FALSE;
++    if (args_len > prefix_len && args[prefix_len] != ' ' && args[prefix_len] != '\t')
++        return FALSE;
++    for (j = 0; j < prefix_len; j++)
++        if (!ps5_chain_sep_match( args[j], prefix[j] )) return FALSE;
++    return TRUE;
++}
++
++/* Return the offset in CommandLine where arguments begin (after the program
++ * name and separating spaces/tabs). A quoted first word ends at its closing
++ * quote; an unquoted one is matched against the resolved image path or its
++ * file name before falling back to the first space or tab, so programs such
++ * as C:\Program Files (x86)\...\game.exe -arg are not cut at the first space. */
++static DWORD ps5_chain_skip_program( const WCHAR *args, DWORD args_len,
++                                     const WCHAR *image, DWORD image_len )
++{
++    DWORD i = 0, base = image_len;
++    BOOL quoted = FALSE;
++
++    if (!args || !args_len) return 0;
++    if (args[0] != '"')
++    {
++        if (ps5_chain_prefix_match( args, args_len, image, image_len ))
++            i = image_len;
++        else if (image)
++        {
++            while (base && image[base - 1] != '\\' && image[base - 1] != '/') base--;
++            if (ps5_chain_prefix_match( args, args_len, image + base, image_len - base ))
++                i = image_len - base;
++        }
++    }
++    if (!i)
++    {
++        for (i = 0; i < args_len; i++)
++        {
++            if (args[i] == '"') quoted = !quoted;
++            else if (!quoted && (args[i] == ' ' || args[i] == '\t')) break;
++        }
++    }
++    while (i < args_len && (args[i] == ' ' || args[i] == '\t')) i++;
++    return i;
++}
++
+ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handle_ptr,
+                                 const RTL_USER_PROCESS_PARAMETERS *params, PS_ATTRIBUTE_LIST *ps_attr )
+ {
+@@ -844,7 +899,6 @@ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handl
+     HANDLE process = 0, thread = 0;
+     char temp[1024];
+     NTSTATUS status;
+-    BOOL quoted = FALSE;
+ 
+     if (request && !*request) request = NULL;
+     if (refused && !*refused) refused = NULL;
+@@ -872,14 +926,9 @@ static NTSTATUS ps5_exec_chain( HANDLE *process_handle_ptr, HANDLE *thread_handl
+         return STATUS_NOT_SUPPORTED;
+     }
+ 
+-    /* The arguments: the command line without its first word (the program),
+-     * split as the C runtime does: a quoted first word ends at its closing quote. */
+-    for (i = 0; i < args_len; i++)
+-    {
+-        if (args[i] == '"') quoted = !quoted;
+-        else if (!quoted && (args[i] == ' ' || args[i] == '\t')) break;
+-    }
+-    while (i < args_len && (args[i] == ' ' || args[i] == '\t')) i++;
++    /* The arguments: the command line without its program name, handling both
++     * quoted paths and unquoted paths with spaces that match the resolved image. */
++    i = ps5_chain_skip_program( args, args_len, image, image_len );
+     args += i;
+     args_len -= i;
+ 
