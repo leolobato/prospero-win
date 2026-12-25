@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 25 Dec 2026 20:30:00 +0800
+Subject: [PATCH] ntdll: Let a PS5 title handle process exit without libc
+ exit().
+
+On PS5 FW 14.00, leaving through libc exit() in process_exit_wrapper()
+runs atexit and __cxa_atexit destructors of later-loaded modules
+(libvulkan.prx and Sony system libraries) before the title's own
+on_exit_report() callback, while background threads are still running.
+On FW 14.00 that triggers an uncaught std::__sce_v2::system_error
+("invalid argument") on a third thread inside Sony's system libraries,
+crashing both normal in-game quits and exec-chain handovers
+(terminate is called(system) / CE-108255-1).
+
+Add pw_wine_set_exit_sink() matching __wine_ps5_set_output_sink() and
+pw_wine_set_present_sink(). When a title registers a sink,
+process_exit_wrapper() still closes fd_socket, atomically clears the
+sink so re-entry cannot loop, and calls the sink instead of exit().
+If no sink is set (or if the sink returns), it falls through to exit()
+as before.
+---
+ dlls/ntdll/unix/server.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 06eb740..e7bf54f 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1592,9 +1592,19 @@ static void init_teb_data( struct thread_data *data )
+  *
+  * Close server socket and exit process normally.
+  */
++static void (*exit_sink)( int status );
++
++DECLSPEC_EXPORT void pw_wine_set_exit_sink( void (*sink)( int status ) )
++{
++    __atomic_store_n( &exit_sink, sink, __ATOMIC_RELEASE );
++}
++
+ void process_exit_wrapper( int status )
+ {
++    void (*sink)( int status ) = __atomic_exchange_n( &exit_sink, NULL, __ATOMIC_ACQ_REL );
++
+     close( fd_socket );
++    if (sink) sink( status );
+     exit( status );
+ }
+ 
+-- 
+2.43.0
