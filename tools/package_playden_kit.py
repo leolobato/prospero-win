@@ -98,7 +98,7 @@ REQUIRED_PROVENANCE: dict[str, dict[str, str]] = {
         "base_revision": "b48b7d7236eca25c7b9dfd6c040c763ae05dde80",
     },
     "foundation": {"revision": "9c0b994a048521af6fb84c73ded364504fe250e9"},
-    "sdk": {"version": "0.50"},
+    "sdk": {"version": "master-dfcd88c5"},
     # dxvk-2.6.2-fence-fix.tar.gz: 2.6.2 with the shared-fence fix and the
     # context lock for The Outer Worlds (Epic), from the v2.6.2-fence-fix.2
     # release of leolobato/dxvk.
@@ -141,10 +141,10 @@ REQUIRED_HELPER_SHA256: dict[str, str] = {
     "FAKE78008": "fe9ef47dabf5de4fc5b72f6fee9a71278486446845adcfe9995058fea22bbccb",
     "FAKE78009": "559658cea0b11877b44af4d2091f982b75663cd9ce3e5b6f8c2bbc9c786ac4e1",
     "FAKE78010": "c534953c24364266170e2985146c89b0fb6609ed8d6441f056191167e0dc721a",
-    # Lapy 66ab4f1, SDK v0.50 (firmware up to 14.22), build_owned_daemon.py --elf-helper --title-rule
+    # Lapy 66ab4f1, SDK master dfcd88c5 (firmware up to 14.42), build_owned_daemon.py --elf-helper --title-rule
     # FAKE78 --allow-list /data/playden/title-rule/allow-list. Its rule was
     # run on a console with a probe allow-list path (results/20261007-title-shells).
-    "FAKE78*": "156d95fcc73e7d00247b9de6c96ec518c9e1f8051f0f143a00f6cb02bf40eb3d",
+    "FAKE78*": "fcf10b0c88f33cf85ff5b066d9411b5f48df89a794eaa6025506b27e003508d8",
 }
 
 
@@ -768,7 +768,7 @@ def _validate_sources(spec: dict[str, Any]) -> dict[str, Any]:
     dxvk = sources["dxvk"]
     if (not isinstance(sdk, dict) or
             sdk.get("version") != REQUIRED_PROVENANCE["sdk"]["version"] or not sdk.get("url")):
-        raise KitError("source provenance must pin SDK 0.50")
+        raise KitError("source provenance must pin SDK master-dfcd88c5")
     if (not isinstance(dxvk, dict) or
             dxvk.get("version") != REQUIRED_PROVENANCE["dxvk"]["version"] or
             dxvk.get("archive_sha256") != REQUIRED_PROVENANCE["dxvk"]["archive_sha256"] or

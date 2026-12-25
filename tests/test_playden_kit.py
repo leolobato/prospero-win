@@ -222,7 +222,7 @@ class Fixture:
                            "url": "https://example/helper"},
                 "foundation": {"revision": FOUNDATION_REVISION,
                                "url": "https://example/foundation"},
-                "sdk": {"version": "0.50", "url": "https://example/sdk"},
+                "sdk": {"version": "master-dfcd88c5", "url": "https://example/sdk"},
                 "dxvk": {"version": "2.6.2", "url": "https://example/dxvk",
                          "archive_sha256": "f5d3bc4e6a01832832a4c4fed449dad157f23cde5c13c24e05dcfd1431919cc0"},
             },
