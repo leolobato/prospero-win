@@ -935,3 +935,5 @@ wine/patches/1074-winebus-ps5-log-why-a-usb-controller-is-skipped.patch
 wine/patches/1075-advapi32-use-the-registry-store-when-there-is-no-mount-manager.patch
 wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers.patch
 wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch
+wine/patches/1079-ntdll-ps5-let-a-title-handle-process-exit.patch
+tests/test_wine_exit_sink.py

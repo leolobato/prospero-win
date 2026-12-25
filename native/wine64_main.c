@@ -1550,8 +1550,11 @@ static int players_stop, players_stopped;
 /* Wine ends the process with exit() when its last program ends. A generic
  * title returns to its catalog; a per-game title records the observation and
  * returns to Home. The callback does not carry Wine's exit status. */
+static volatile int exit_report_started;
+
 static void on_exit_report(void)
 {
+    if (__atomic_exchange_n(&exit_report_started, 1, __ATOMIC_ACQ_REL)) return;
     PS5LOG_LOG("PW_WINE64 exit sink_calls=%lu", sink_calls);
     /* The game is gone and can't stop what it left running. The console closes
      * the pads with this process, or with the program a chain goes to. A frame
@@ -1584,6 +1587,17 @@ static void on_exit_report(void)
     }
     pw_diagnostics_close("wine64-exit");
     if (per_game_mode) return_to_home();
+}
+
+/* Direct exit hook registered with ntdll (patch 1079) so the title ends via
+ * sceSystemServiceLoadExec without running libc exit()/atexit() teardown
+ * while background threads are still live (avoids FW 14.00
+ * std::__sce_v2::system_error). Falls back to _exit() if LoadExec fails. */
+static void on_wine_exit(int status)
+{
+    PS5LOG_LOG("PW_WINE64 exit status=%d direct=1", status);
+    on_exit_report();
+    _exit(status);
 }
 
 /* ---- library ------------------------------------------------------------ */
@@ -2755,6 +2769,10 @@ int main(int argc, char **argv)
         wine_dlsym_fn = (void *(*)(void *, const char *))(uintptr_t)pw_prx_lookup(start.descriptor, "dlsym");
     atexit(on_exit_report);
     if (status == PW_OK) {
+        void (*set_exit_sink)(void (*)(int)) = (void (*)(void (*)(int)))
+            (uintptr_t)pw_prx_lookup(start.descriptor, "pw_wine_set_exit_sink");
+        PS5LOG_LOG("PW_WINE64 exit_sink=%d", set_exit_sink != NULL);
+        if (set_exit_sink) set_exit_sink(on_wine_exit);
         void (*set_sink)(void (*)(const char *, size_t)) = (void (*)(void (*)(const char *, size_t)))
             (uintptr_t)pw_prx_lookup(start.descriptor, "__wine_ps5_set_output_sink");
         PS5LOG_LOG("PW_WINE64 output_sink=%d", set_sink != NULL);
