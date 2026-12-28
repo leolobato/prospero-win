@@ -484,7 +484,9 @@ fi
 stamp=$(
     { printf '%s\n' "$WINE_COMMIT" "$CONFIGURE_ARGS" "$sdk" "$FREETYPE_SHA256" \
         "$cflags" "$gnutls_args" "${GNUTLS_LIBS:-}" "ccache=$ccache" \
-        "${GSTREAMER_CFLAGS:-}" "${GSTREAMER_LIBS:-}"
+        "${GSTREAMER_CFLAGS:-}" "${GSTREAMER_LIBS:-}" \
+        "ac_cv_lib_soname_freetype=libfreetype.so" "ac_cv_lib_soname_vulkan=libvulkan.so" \
+        "ac_cv_have_resolv=none required"
       for patch in $ordered; do cat "$patches/$patch"; done
       cat "$root/tools/stage_vk_batch.py" "$root/tools/generate_vk_codecs.py" "$root"/wine/ps5/pw_vk_*.[ch] \
           "$root"/wine/ps5/vulkan/*.[ch] "$root/wine/ps5/time/pw_qpc_clock.h" "$root/wine/ps5/input/pw_key_shared.h" \
@@ -830,7 +832,7 @@ if [ "$prx_status" = 0 ]; then
     "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
         -c "$root/wine/ps5/pw_dnsapi_libc.c" -o "$prx/obj/pw_dnsapi_libc.o" ||
         fail "cannot compile pw_dnsapi_libc.c"
-    link_prx dnsapi dlls/dnsapi/dnsapi.so "$prx/obj/dnsapi_desc.o $prx/obj/pw_dnsapi_libc.o" "$prx/ntdll.shared.elf"
+    link_prx dnsapi dlls/dnsapi/dnsapi.so "$prx/obj/dnsapi_desc.o $prx/obj/pw_dnsapi_libc.o $prx/obj/emutls.o" "$prx/ntdll.shared.elf"
     if [ -n "$media_root" ]; then
         media_adapters=$(python3 "$root/tools/build_media_prx_adapters.py" "$sdk" "$prx/media-adapters") ||
             fail "cannot build title-safe media adapters"

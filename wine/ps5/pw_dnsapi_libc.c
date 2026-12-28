@@ -84,7 +84,6 @@ static int pw_console_get_server(int which, char out[16])
     union pw_net_ctl_info info;
     int32_t code = which ? PW_NET_CTL_INFO_SECONDARY_DNS : PW_NET_CTL_INFO_PRIMARY_DNS;
 
-    out[0] = 0;
     if (sceNetCtlGetInfo(code, &info) < 0) return -1;
     memcpy(out, which ? info.secondary_dns : info.primary_dns, 16);
     out[15] = 0;
@@ -98,7 +97,13 @@ int (*pw_dnsapi_get_server)(int, char[16]) = pw_console_get_server;
 int (*pw_dnsapi_get_server)(int, char[16]) = NULL;
 #endif
 
-static struct __res_state pw_res_state;
+/* _Thread_local: dlls/dnsapi/libresolv.c's init_resolver() checks and sets
+ * _res.options's RES_INIT bit with no locking of its own, on the assumption
+ * (true on the BSDs and modern glibc, where __res_state()/_res is already
+ * per-thread) that two threads calling it at once never interleave through
+ * the same struct. wine/ps5/pw_ws2_32_libc.c's own h_errno-equivalent is
+ * _Thread_local for the same reason. */
+static _Thread_local struct __res_state pw_res_state;
 
 struct __res_state *__res_state(void)
 {
@@ -110,7 +115,7 @@ struct __res_state *__res_state(void)
  * resolv_query() reads the h_errno macro unconditionally after any
  * res_query() call, successful or not - so this is needed regardless of
  * what __res_query() below does with it. */
-static int pw_h_errno;
+static _Thread_local int pw_h_errno;
 
 int *__h_errno(void)
 {
