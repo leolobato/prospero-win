@@ -120,7 +120,7 @@ FREETYPE_EXPORTS="FT_Activate_Size FT_Done_Face FT_Done_FreeType FT_Done_Glyph F
  FT_Set_Pixel_Sizes FT_Vector_Length FT_Vector_Transform FT_Vector_Unit"
 TARGETS="dlls/ntdll/ntdll.so dlls/win32u/win32u.so server/wineserver dlls/winevulkan/winevulkan.so
  dlls/opengl32/opengl32.so dlls/ws2_32/ws2_32.so dlls/crypt32/crypt32.so dlls/dwrite/dwrite.so
- dlls/winebus.sys/winebus.so dlls/nsiproxy.sys/nsiproxy.so"
+ dlls/winebus.sys/winebus.so dlls/nsiproxy.sys/nsiproxy.so dlls/dnsapi/dnsapi.so"
 # The PE modules the patches change: every xinput built from xinput1_3's
 # source reads the title's controller (patch 0470); xinput9_1_0 forwards to
 # xinput1_4. quartz: its renderers wait for a state change without the filter
@@ -502,6 +502,7 @@ if [ ! -f "$build/Makefile" ] || [ "$(cat "$build/.prospero-stamp" 2>/dev/null)"
             CFLAGS="$cflags" \
             FREETYPE_CFLAGS="-I$ft/src/include" FREETYPE_LIBS="$ft/libfreetype.a" \
             ac_cv_lib_soname_freetype=libfreetype.so ac_cv_lib_soname_vulkan=libvulkan.so \
+            ac_cv_have_resolv="none required" \
             $gnutls_args --with-wine-tools="$host_tools" "$@" > "$work/configure.log" 2>&1) ||
             fail "configure failed; see $work/configure.log"
     }
@@ -549,7 +550,7 @@ status=0
 for step in "dlls/ntdll/ntdll.so|$heap $dmem" "dlls/win32u/win32u.so|" "server/wineserver|$heap" \
         "dlls/winevulkan/winevulkan.so|" "dlls/opengl32/opengl32.so|" "dlls/ws2_32/ws2_32.so|" \
         "dlls/crypt32/crypt32.so|" "dlls/dwrite/dwrite.so|" "dlls/winebus.sys/winebus.so|" \
-        "dlls/nsiproxy.sys/nsiproxy.so|$work/heap/pw_nsiproxy_libc.o" \
+        "dlls/nsiproxy.sys/nsiproxy.so|$work/heap/pw_nsiproxy_libc.o" "dlls/dnsapi/dnsapi.so|" \
         $([ -f "$tls/lib/libgnutls.a" ] && echo "dlls/secur32/secur32.so|") \
         $([ -n "$media_root" ] && echo "dlls/winegstreamer/winegstreamer.so|"); do
     target=${step%%|*}; objects=${step#*|}
@@ -703,6 +704,8 @@ if [ "$prx_status" = 0 ]; then
         __wine_unix_call_funcs __wine_unix_call_wow64_funcs
     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/dwrite_desc.c" \
         __wine_unix_call_funcs __wine_unix_call_wow64_funcs
+    python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/dnsapi_desc.c" \
+        __wine_unix_call_funcs __wine_unix_call_wow64_funcs
     if [ -f "$tls/lib/libgnutls.a" ]; then
         python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/secur32_desc.c" \
             __wine_unix_call_funcs __wine_unix_call_wow64_funcs
@@ -722,7 +725,7 @@ if [ "$prx_status" = 0 ]; then
     python3 "$root/tools/gen_prx_descriptor.py" "$prx/obj/libfreetype_desc.c" $FREETYPE_EXPORTS
     for unit in ntdll_desc win32u_desc wineserver_desc wowprospero_desc wineps5_desc \
             libfreetype_desc xinput_desc winebus_desc nsiproxy_desc winevulkan_desc opengl32_desc ws2_32_desc crypt32_desc dwrite_desc \
-            libvulkan_desc $([ -f "$tls/lib/libgnutls.a" ] && echo secur32_desc libgnutls_desc) \
+            dnsapi_desc libvulkan_desc $([ -f "$tls/lib/libgnutls.a" ] && echo secur32_desc libgnutls_desc) \
             $([ -n "$media_root" ] && echo winegstreamer_desc); do
         "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC -I"$root/wine/ps5" \
             -c "$prx/obj/$unit.c" -o "$prx/obj/$unit.o" || fail "cannot compile $unit.c"
@@ -818,6 +821,16 @@ if [ "$prx_status" = 0 ]; then
     # NULL table, and Chromium (Battle.net's login page) aborts laying out
     # text.
     link_prx dwrite dlls/dwrite/dwrite.so "$prx/obj/dwrite_desc.o" "$prx/ntdll.shared.elf"
+    # DNS API's Unix side: without it GetNetworkParams/DnsQueryConfig
+    # silently report an empty DNS server list instead of failing, and a
+    # title whose own network-init retries forever on that empty list hangs
+    # rather than erroring out (Warhawk Revived: stuck on "Initializing
+    # network"). Unlike dwrite this degrades instead of faulting, which is
+    # why the symptom is a hang and not a crash.
+    "$sdk/bin/prospero-clang" -std=c11 -O2 -Wall -Wextra -Werror -fPIC \
+        -c "$root/wine/ps5/pw_dnsapi_libc.c" -o "$prx/obj/pw_dnsapi_libc.o" ||
+        fail "cannot compile pw_dnsapi_libc.c"
+    link_prx dnsapi dlls/dnsapi/dnsapi.so "$prx/obj/dnsapi_desc.o $prx/obj/pw_dnsapi_libc.o" "$prx/ntdll.shared.elf"
     if [ -n "$media_root" ]; then
         media_adapters=$(python3 "$root/tools/build_media_prx_adapters.py" "$sdk" "$prx/media-adapters") ||
             fail "cannot build title-safe media adapters"
@@ -906,7 +919,7 @@ owners = {"dlls/ntdll/": "dlls/ntdll/ntdll.so", "dlls/win32u/": "dlls/win32u/win
           "dlls/opengl32/": "dlls/opengl32/opengl32.so", "dlls/ws2_32/": "dlls/ws2_32/ws2_32.so",
           "dlls/crypt32/": "dlls/crypt32/crypt32.so", "dlls/dwrite/": "dlls/dwrite/dwrite.so",
           "dlls/secur32/": "dlls/secur32/secur32.so", "dlls/nsiproxy.sys/": "dlls/nsiproxy.sys/nsiproxy.so",
-          "dlls/winegstreamer/": "dlls/winegstreamer/winegstreamer.so"}
+          "dlls/winegstreamer/": "dlls/winegstreamer/winegstreamer.so", "dlls/dnsapi/": "dlls/dnsapi/dnsapi.so"}
 unresolved = {target: set() for target in owners.values()}
 # lld prints each unresolved symbol, then ">>> referenced by" lines whose
 # continuation names the object ("dir/file.o:(function)"); the object's
@@ -953,7 +966,7 @@ objdump = shutil.which("llvm-objdump-18") or shutil.which("llvm-objdump") or f"{
 SYSCALL_ALLOWED = {"__wine_syscall_dispatcher", "__wine_unix_call_dispatcher"}
 ntdll_exports = exports("ntdll.shared.elf", prx) if (Path(prx) / "ntdll.shared.elf").is_file() else set()
 for name in ("ntdll", "win32u", "wineserver", "wowprospero", "wineps5", "libfreetype", "xinput1_3", "winebus", "nsiproxy",
-             "winevulkan", "opengl32", "ws2_32", "crypt32", "dwrite", "libvulkan", "secur32", "libgnutls", "winegstreamer") if not prx_status.startswith("skipped") else ():
+             "winevulkan", "opengl32", "ws2_32", "crypt32", "dwrite", "dnsapi", "libvulkan", "secur32", "libgnutls", "winegstreamer") if not prx_status.startswith("skipped") else ():
     module = Path(prx) / "sce_module" / f"{name}.prx"
     link_log = Path(prx) / f"{name}.link.log"
     if name in ("libvulkan", "secur32", "libgnutls", "winegstreamer") and not link_log.is_file():
@@ -976,7 +989,7 @@ for name in ("ntdll", "win32u", "wineserver", "wowprospero", "wineps5", "libfree
                    if len(fields) >= 8 and fields[6] == "UND"}
         provided = title_exports | (ntdll_exports if name in ("win32u", "wowprospero", "wineps5",
                                                               "xinput1_3", "winebus", "nsiproxy", "winevulkan", "opengl32", "ws2_32",
-                                                              "crypt32", "dwrite", "secur32", "winegstreamer") else set())
+                                                              "crypt32", "dwrite", "dnsapi", "secur32", "winegstreamer") else set())
         entry["title_unbound"] = sorted((imports & exports("libkernel_sys.so")) - provided)
         # Nor does it get the WebKit process's libraries: ws2_32's getaddrinfo,
         # bound to libScePosixForWebKit, jumped to 0 in GTA IV (measured).

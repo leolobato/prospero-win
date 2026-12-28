@@ -123,6 +123,10 @@ $(eval $(call test_rule,test_pw_wine_compat,tests/test_pw_wine_compat.c wine/ps5
 PW_WS2_32_TEST_FLAGS := -D_DEFAULT_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 $(foreach name,getaddrinfo freeaddrinfo getnameinfo gethostbyname \
 	gethostbyaddr gethostname,-D$(name)=pw_test_$(name))
 $(eval $(call test_rule,test_pw_ws2_32_libc,tests/test_pw_ws2_32_libc.c wine/ps5/pw_ws2_32_libc.c,$(PW_WS2_32_TEST_FLAGS)))
+# Same reason as PW_WS2_32_TEST_FLAGS: keep glibc's own resolver internals,
+# which share these exact names, out of the way.
+PW_DNSAPI_TEST_FLAGS := $(foreach name,__res_init __res_query __res_state __h_errno,-D$(name)=pw_test_$(name))
+$(eval $(call test_rule,test_pw_dnsapi_libc,tests/test_pw_dnsapi_libc.c wine/ps5/pw_dnsapi_libc.c,$(PW_DNSAPI_TEST_FLAGS)))
 $(eval $(call test_rule,test_pw_nsiproxy_libc,tests/test_pw_nsiproxy_libc.c,-std=gnu11))
 $(eval $(call test_rule,test_pw_launcher_render,tests/test_pw_launcher_render.c src/pw_launcher_render.c,))
 $(eval $(call test_rule,test_pw_pad,tests/test_pw_pad.c src/pw_pad.c,))
@@ -196,7 +200,7 @@ $(eval $(call test_rule,test_pw_key_shared,tests/test_pw_key_shared.c,))
 TESTS := test_pw_title_id test_pw_title_sandbox test_pw_title_runtime test_pw_publication_sha256 test_pw_title_publication_native test_pw_title_publication test_pw_title_publication_cpp test_pw_qpc_clock test_pw_key_shared test_pw_title_launch test_pw_title_session test_pw_diagnostics test_pw_x86_hostexec test_pw_app_profile test_pw_profile_catalog test_pw_present \
 	test_pw_wine_heap test_pw_wine_dmem test_pw_wine_sections test_pw_wine_dmem_ps5 test_pw_wine_prx test_pw_wine_start test_pw_wine_launch test_pw_script_input test_pw_game_profile test_pw_steam_view test_pw_prefix_temp test_pw_tsc_calibrate test_pw_wine_prefix_cpu test_vk_command_stream test_vk_spsc test_vk_replay test_vk_wire test_vk_codec \
 	test_pw_wine_library test_pw_wine_display test_pw_hid test_pw_hid_ps5 test_pw_usb_hid test_pw_spinner test_pw_wine_dl test_pw_wine_sink \
-	test_pw_wine_threads test_pw_wine_compat test_pw_wine_cwd test_pw_wine_cwd_listing test_pw_ws2_32_libc test_pw_nsiproxy_libc test_pw_launcher_render test_pw_pad test_pw_game_menu test_pw_input_switch test_pw_input_map test_pw_invite_prompt test_pw_helper_notify test_pw_helper_channel test_pw_osk test_pw_osk_ps5 \
+	test_pw_wine_threads test_pw_wine_compat test_pw_wine_cwd test_pw_wine_cwd_listing test_pw_ws2_32_libc test_pw_dnsapi_libc test_pw_nsiproxy_libc test_pw_launcher_render test_pw_pad test_pw_game_menu test_pw_input_switch test_pw_input_map test_pw_invite_prompt test_pw_helper_notify test_pw_helper_channel test_pw_osk test_pw_osk_ps5 \
 	test_pw_guest_fp test_pw_vm test_pw_x86_block test_pw_x86_flat test_pw_x86_cache test_pw_x86_code_pages test_pw_wow_smc_pages test_pw_wow_thread_budget test_pw_wow_tsc_clock test_pw_wow_call_top \
 	test_pw_x86_engine test_pw_x86_chaining test_pw_x86_residency test_pw_x86_global_residency test_pw_x86_reencode test_pw_x86_smc test_pw_x86_fault_markers test_pw_x86_lazyflags \
 	test_pw_guest_call test_pw_x87 test_pw_x87_native test_pw_audio_ps5 test_pw_audio_in_ps5 test_pw_audio_mix test_pw_audio_route test_pw_audio_capture test_pw_audio_endpoints test_pw_agc_submit_lifecycle \
