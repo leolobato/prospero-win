@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theghostonline <theghostonline@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:00:00 +0000
+Subject: [PATCH] ntdll, server: Sleep on a shared event's own cell.
+
+A wait that finds nothing on its event's shared word went to the server:
+its lock, the word handed over, two signal masks and a read from the wake
+pipe, and for whoever signals the same again with a write to that pipe.
+Sampled on a console by a timer signal (RESIDENT EVIL 7 in VR, firmware
+14.23, 25 ms a frame), the game's main thread spent 6.6 ms of every frame
+in NtSetEvent, about 770 calls that woke the engine's eight job threads:
+2 ms in the signal masks, 1.5 in the pipe, 2 in the server's lock.
+
+The wait now sleeps on the cell itself (_umtx_op), as Wine's fsync does on
+Linux, and whoever signals wakes it with that one call, or with none when
+nobody sleeps. The server wakes the sleepers whenever it takes a word, so
+waits on several objects, queries, closes and pulses mix with it as before.
+A manual event counts how often it was set, so a reset right after a set
+doesn't keep back a thread that waited; a pulsed auto event stays set for
+the sleeper it finds. A sleep longer than 100 ms goes to the server, and an
+older server offers none of this (wakes stays 0). Alertable waits, waits
+until an absolute time and polls are as before.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 36cd36f..f12cc4a 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -333,7 +333,7 @@ static unsigned long long nonmutex_hints[64];
+ static const struct pw_mutex_backend *shared_mutex_backend;
+ #include "wine/ps5_sync_backend.h"
+ static const struct pw_sync_backend *shared_sync_backend;
+-#include "wine/ps5_sync_spin.h"
++#include "wine/ps5_sync_sleep.h"
+ /* How long a wait looks at a shared word before it sleeps (ps5_sync_spin.h), in TSC ticks; 0: not at all. */
+ static unsigned int shared_sync_spin;
+ 
+@@ -612,7 +612,12 @@ static unsigned int server_try_shared_sync_inprocess(HANDLE handle, unsigned int
+             data->ps5_sync_wait = PW_SYNC_SPIN_CLOCK();
+             if (!pw_sync_word_spin_wait(word, &data->ps5_sync_spin, max, when == TIMEOUT_INFINITE ? 0 :
+                                         (uint64_t)-when * PW_SYNC_SPIN_TICKS_PER_US / 10, data->ps5_sync_wait))
+-                return STATUS_NOT_IMPLEMENTED; /* and server_shared_sync_slept says how long it was */
++            {
++                uint64_t left = when == TIMEOUT_INFINITE ? PW_SYNC_SLEEP_MAX_US : (uint64_t)-when / 10;
++                if (!pw_sync_word_sleep(word, min(left, PW_SYNC_SLEEP_MAX_US)))
++                    return STATUS_NOT_IMPLEMENTED; /* and server_shared_sync_slept says how long it was */
++                server_shared_sync_slept();
++            }
+             data->ps5_sync_wait = 0;
+         }
+     }
+@@ -622,9 +627,11 @@ static unsigned int server_try_shared_sync_inprocess(HANDLE handle, unsigned int
+         if (operation == PW_SYNC_RELEASE)
+         {
+             if (!pw_sync_word_try_release(word, count, &old)) return STATUS_NOT_IMPLEMENTED;
++            pw_sync_word_wake_waiters(word, old, count);
+         }
+         else if (!pw_sync_word_try_event(word, operation == PW_SYNC_SET, &old))
+             return STATUS_NOT_IMPLEMENTED;
++        else if (operation == PW_SYNC_SET) pw_sync_word_wake_waiters(word, old, 1);
+         if (previous) *previous = old;
+     }
+     return STATUS_SUCCESS;
+@@ -648,6 +655,20 @@ unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsig
+ #endif
+ }
+ 
++/* What is left of a wait's own time for the ordinary wait after it looked or slept on the shared word in vain. */
++const LARGE_INTEGER *server_shared_sync_rest(const LARGE_INTEGER *timeout, LARGE_INTEGER *rest)
++{
++#ifdef WINE_INPROCESS_SERVER
++    struct thread_data *data = get_thread_data();
++    if (!data->ps5_sync_wait || !timeout || timeout->QuadPart >= 0) return timeout;
++    rest->QuadPart = timeout->QuadPart + (LONGLONG)((PW_SYNC_SPIN_CLOCK() - data->ps5_sync_wait) * 10 / PW_SYNC_SPIN_TICKS_PER_US);
++    if (rest->QuadPart > 0) rest->QuadPart = 0;
++    return rest;
++#else
++    return timeout;
++#endif
++}
++
+ /* After the ordinary wait that follows a look in vain: how long this thread's waits take. */
+ void server_shared_sync_slept(void)
+ {
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index b258e91..ea7ef5b 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2384,6 +2384,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+ {
+     union select_op select_op;
+     UINT flags = SELECT_INTERRUPTIBLE;
++    LARGE_INTEGER rest;
+     unsigned int ret;
+ 
+     TRACE( "handle %p, alertable %u, timeout %s\n", handle, alertable, debugstr_timeout(timeout) );
+@@ -2408,6 +2409,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+         return ret;
+ 
+     if (alertable) flags |= SELECT_ALERTABLE;
++    else timeout = server_shared_sync_rest( timeout, &rest );
+     select_op.wait.op = SELECT_WAIT;
+     select_op.wait.handles[0] = wine_server_obj_handle( handle );
+     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index fc9c634..cc7df17 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -265,6 +265,7 @@ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LAR
+ extern void server_clear_fast_mutex_hint( HANDLE handle );
+ extern void server_clear_shared_mutex_slot( HANDLE handle );
+ extern void server_shared_sync_slept(void);
++extern const LARGE_INTEGER *server_shared_sync_rest(const LARGE_INTEGER *timeout, LARGE_INTEGER *rest);
+ extern unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsigned int count,
+                                             const LARGE_INTEGER *timeout, unsigned int *previous);
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 78f64d4..0dd5259 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1143,6 +1143,7 @@ SOURCES = \
+ 	wine/ps5_mutex_backend.h \
+ 	wine/ps5_mutex_word.h \
+ 	wine/ps5_sync_backend.h \
++	wine/ps5_sync_sleep.h \
+ 	wine/ps5_sync_spin.h \
+ 	wine/ps5_sync_word.h \
+ 	wine/rbtree.h \
+diff --git a/include/wine/ps5_sync_sleep.h b/include/wine/ps5_sync_sleep.h
+new file mode 100644
+index 0000000..85b34fa
+--- /dev/null
++++ b/include/wine/ps5_sync_sleep.h
+@@ -0,0 +1,99 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* A wait on a shared event or semaphore that finds nothing sleeps on the cell itself, as Wine's fsync does on Linux.
++ *
++ * Without it that wait goes to the server: its lock, the word handed over, two signal masks, a read from the wake pipe,
++ * and as much again with a write to that pipe for whoever signals. Sampled on a console (RESIDENT EVIL 7 in VR), one
++ * NtSetEvent that wakes a job thread was 8.5 us, 770 of them a frame.
++ *
++ * A sleeper counts itself in, notes the cell's turn, looks at the word once more and sleeps while the turn stays. Whoever
++ * changes the word and finds sleepers takes a turn and wakes them: one system call, and none when nobody sleeps. The
++ * server does the same as it takes a word (pw_sync_word_wake_frozen), so a sleeper goes there when the word is no longer
++ * the clients'. Both halves have to know: a server without this leaves `wakes` at 0 and nobody sleeps on its cells.
++ * A sleep that lasts goes to the server all the same (PW_SYNC_SLEEP_MAX_US): what waits for long is its to see. */
++#ifndef WINE_PS5_SYNC_SLEEP_H
++#define WINE_PS5_SYNC_SLEEP_H
++#include <limits.h>
++#include <time.h>
++#include "ps5_sync_spin.h"
++
++#define PW_SYNC_SLEEP_MAX_US 100000u
++
++#ifndef PW_SYNC_SLEEP_WAIT
++/* FreeBSD's own numbers: UMTX_OP_WAIT_UINT_PRIVATE and UMTX_OP_WAKE_PRIVATE; the time is relative, on the monotonic clock. */
++extern int _umtx_op( void *obj, int op, unsigned long val, void *uaddr, void *uaddr2 );
++struct pw_umtx_time { struct timespec timeout; uint32_t flags, clockid; };
++static inline void pw_sync_sleep_wait(uint32_t *turn, uint32_t seen, uint64_t us)
++{
++    struct pw_umtx_time t = {{(time_t)(us / 1000000), (long)(us % 1000000) * 1000}, 0, 4 /* CLOCK_MONOTONIC */};
++    _umtx_op(turn, 15, seen, (void *)sizeof(t), &t);
++}
++static inline void pw_sync_sleep_wake(uint32_t *turn, int count) { _umtx_op(turn, 16, (unsigned long)count, NULL, NULL); }
++#define PW_SYNC_SLEEP_WAIT(turn, seen, us) pw_sync_sleep_wait(turn, seen, us)
++#define PW_SYNC_SLEEP_WAKE(turn, count) pw_sync_sleep_wake(turn, count)
++#endif
++
++/* After a change of the word by a sequentially consistent operation. */
++static inline void pw_sync_word_wake(struct pw_sync_word *cell, int count)
++{
++    if (!__atomic_load_n(&cell->sleepers, __ATOMIC_SEQ_CST)) return;
++    __atomic_add_fetch(&cell->turn, 1, __ATOMIC_SEQ_CST);
++    PW_SYNC_SLEEP_WAKE(&cell->turn, count);
++}
++
++/* An event was set or a semaphore released, and old is what the word held: who may go on now. An event that was already
++ * set has nobody asleep that isn't on its way. */
++static inline void pw_sync_word_wake_waiters(struct pw_sync_word *cell, uint32_t old, uint32_t count)
++{
++    if (cell->kind == PW_SYNC_SEMAPHORE) pw_sync_word_wake(cell, (int)count);
++    else if (old) return;
++    else if (cell->kind == PW_SYNC_AUTO_EVENT) pw_sync_word_wake(cell, 1);
++    else
++    {
++        __atomic_add_fetch(&cell->sets, 1, __ATOMIC_SEQ_CST);
++        pw_sync_word_wake(cell, INT_MAX);
++    }
++}
++
++/* The server takes the word, under its lock: pw_sync_word_freeze, and the sleepers come to the server too. Returns how
++ * many there were. */
++static inline uint32_t pw_sync_word_wake_frozen(struct pw_sync_word *cell)
++{
++    const uint32_t asleep = __atomic_load_n(&cell->sleepers, __ATOMIC_SEQ_CST);
++    pw_sync_word_wake(cell, INT_MAX);
++    return asleep;
++}
++
++/* 1: the wait is satisfied. 0: to the server, or us microseconds are over. */
++static inline int pw_sync_word_sleep(struct pw_sync_word *cell, uint64_t us)
++{
++    const uint64_t start = PW_SYNC_SPIN_CLOCK();
++    uint32_t sets;
++    int ret = 0;
++
++    if (!cell->wakes) return 0;
++    __atomic_add_fetch(&cell->sleepers, 1, __ATOMIC_SEQ_CST);
++    sets = __atomic_load_n(&cell->sets, __ATOMIC_SEQ_CST);
++    for (;;)
++    {
++        const uint32_t turn = __atomic_load_n(&cell->turn, __ATOMIC_SEQ_CST);
++        const uint64_t word = __atomic_load_n(&cell->word, __ATOMIC_SEQ_CST);
++        uint64_t gone;
++
++        if (cell->kind == PW_SYNC_MANUAL_EVENT && __atomic_load_n(&cell->sets, __ATOMIC_SEQ_CST) != sets)
++        {
++            ret = 1; /* set while this thread waited, whatever it is now */
++            break;
++        }
++        if (word & PW_SYNC_WORD_SLOW) break;
++        if (word)
++        {
++            if ((ret = pw_sync_word_try_wait(cell))) break;
++            continue; /* another thread was first, or the server */
++        }
++        if ((gone = (PW_SYNC_SPIN_CLOCK() - start) / PW_SYNC_SPIN_TICKS_PER_US) >= us) break;
++        PW_SYNC_SLEEP_WAIT(&cell->turn, turn, us - gone);
++    }
++    __atomic_sub_fetch(&cell->sleepers, 1, __ATOMIC_SEQ_CST);
++    return ret;
++}
++#endif
+diff --git a/include/wine/ps5_sync_word.h b/include/wine/ps5_sync_word.h
+index 70ce3a3..87c01f2 100644
+--- a/include/wine/ps5_sync_word.h
++++ b/include/wine/ps5_sync_word.h
+@@ -19,6 +19,11 @@ struct __attribute__((aligned(64))) pw_sync_word
+     uint64_t word;
+     uint32_t kind;
+     uint32_t maximum;
++    /* ps5_sync_sleep.h; all 0 in a cell of a server that doesn't know them */
++    uint32_t wakes;     /* the server wakes the sleepers when it takes the word */
++    uint32_t sleepers;  /* threads asleep on turn, or on their way there or back */
++    uint32_t turn;      /* moves on for every wake */
++    uint32_t sets;      /* how often a manual event was set: its sleepers go on though it was reset at once */
+ };
+ 
+ static inline int pw_sync_word_value_valid(const struct pw_sync_word *cell, uint32_t value)
+@@ -66,7 +71,7 @@ static inline int pw_sync_word_try_event(struct pw_sync_word *cell, int set,
+     if ((old & PW_SYNC_WORD_SLOW) || !pw_sync_word_value_valid(cell, (uint32_t)old)) return 0;
+     next = (uint32_t)set;
+     if (!__atomic_compare_exchange_n(&cell->word, &old, next, 0,
+-                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
++                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 0;
+     *previous = (uint32_t)old;
+     return 1;
+ }
+@@ -81,7 +86,7 @@ static inline int pw_sync_word_try_release(struct pw_sync_word *cell, uint32_t c
+         count > cell->maximum - (uint32_t)old) return 0;
+     next = old + count;
+     if (!__atomic_compare_exchange_n(&cell->word, &old, next, 0,
+-                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return 0;
++                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 0;
+     *previous = (uint32_t)old;
+     return 1;
+ }
+@@ -90,7 +95,7 @@ static inline int pw_sync_word_try_release(struct pw_sync_word *cell, uint32_t c
+  * entries must preserve the existing legacy state instead of adopting again. */
+ static inline int pw_sync_word_freeze(struct pw_sync_word *cell, uint32_t *snapshot)
+ {
+-    uint64_t old = __atomic_fetch_or(&cell->word, PW_SYNC_WORD_SLOW, __ATOMIC_ACQ_REL);
++    uint64_t old = __atomic_fetch_or(&cell->word, PW_SYNC_WORD_SLOW, __ATOMIC_SEQ_CST);
+     if (old & PW_SYNC_WORD_SLOW) return 0;
+     *snapshot = (uint32_t)old;
+     return 1;
+diff --git a/server/event.c b/server/event.c
+index b1765ff..4da773f 100644
+--- a/server/event.c
++++ b/server/event.c
+@@ -66,7 +66,10 @@ void ps5_sync_enter_slow(struct ps5_sync_cell *cell)
+     assert(cell->sync && *cell->binding == cell);
+     ps5_sync_queue_publish(cell);
+     if (pw_sync_word_freeze(&cell->word, &snapshot))
++    {
+         cell->adopt_value(cell->sync, snapshot);
++        cell->asleep = pw_sync_word_wake_frozen(&cell->word);
++    }
+ }
+ 
+ struct ps5_sync_cell *ps5_sync_prepare(struct object *sync, struct ps5_sync_cell **binding, int *disabled,
+@@ -87,6 +90,7 @@ struct ps5_sync_cell *ps5_sync_prepare(struct object *sync, struct ps5_sync_cell
+     cell = storage;
+     memset(cell, 0, sizeof(*cell));
+     pw_sync_word_init(&cell->word, kind, read_value(sync), maximum);
++    cell->word.wakes = 1;
+     cell->sync = grab_object(sync);
+     cell->binding = binding;
+     cell->disabled = disabled;
+@@ -595,6 +599,15 @@ DECL_HANDLER(event_op)
+     if (!(event = get_event_obj( current->process, req->handle, EVENT_MODIFY_STATE ))) return;
+     assert( event->sync->ops == &event_sync_ops ); /* never called with inproc syncs */
+     sync = (struct event_sync *)event->sync;
++#ifdef WINE_INPROCESS_SERVER
++    /* Client threads asleep on the word wait for the event as much as those in the queue. A manual event tells them by
++     * its count before they come here; an auto event that is pulsed stays set for the one that is on its way. */
++    if (sync->fast)
++    {
++        sync->fast->asleep = 0;
++        if (sync->manual && req->op != RESET_EVENT) __atomic_add_fetch( &sync->fast->word.sets, 1, __ATOMIC_SEQ_CST );
++    }
++#endif
+     ps5_event_enter_slow(sync);
+ 
+     reply->state = sync->signaled;
+@@ -602,6 +615,9 @@ DECL_HANDLER(event_op)
+     {
+     case PULSE_EVENT:
+         set_event( event );
++#ifdef WINE_INPROCESS_SERVER
++        if (!sync->manual && sync->signaled && sync->fast && sync->fast->asleep) break;
++#endif
+         reset_event( event );
+         break;
+     case SET_EVENT:
+diff --git a/server/ps5_sync.h b/server/ps5_sync.h
+index 36d1e32..a7bd252 100644
+--- a/server/ps5_sync.h
++++ b/server/ps5_sync.h
+@@ -3,7 +3,7 @@
+ #define WINE_SERVER_PS5_SYNC_H
+ #ifdef WINE_INPROCESS_SERVER
+ #include "wine/list.h"
+-#include "wine/ps5_sync_word.h"
++#include "wine/ps5_sync_sleep.h"
+ struct object;
+ struct thread;
+ struct ps5_sync_cell
+@@ -17,6 +17,7 @@ struct ps5_sync_cell
+     struct list active_entry;
+     struct list pending_entry;
+     int pending;
++    unsigned int asleep; /* on the word when the server last took it (ps5_sync_sleep.h) */
+ };
+ extern void ps5_sync_enter_slow(struct ps5_sync_cell *cell);
+ extern struct ps5_sync_cell *ps5_sync_prepare(struct object *sync, struct ps5_sync_cell **binding, int *disabled,
