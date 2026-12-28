@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theghostonline <theghostonline@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 08:00:00 +0000
+Subject: [PATCH] ntdll: Keep the TSC clock after an interrupt.
+
+The TSC clock of patch 0900 makes a new anchor every second, between two
+readings of the TSC that may be at most 5 us apart. An interrupt there gave
+STATUS_RETRY, which RtlQueryPerformanceCounter takes for "not supported":
+it went back to a system call for every reading until the game was closed.
+Read again instead, up to 200 times.
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 43ec511..e45c684 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3967,48 +3967,53 @@ NTSTATUS WINAPI NtRollbackTransaction( HANDLE transaction, BOOLEAN wait )
+ }
+ 
+ /***********************************************************************
+  *           NtConvertBetweenAuxiliaryCounterAndPerformanceCounter (NTDLL.@)
+  */
+ NTSTATUS WINAPI NtConvertBetweenAuxiliaryCounterAndPerformanceCounter( ULONG flag, ULONGLONG *from, ULONGLONG *to, ULONGLONG *error )
+ {
+     FIXME( "%#x, %p, %p, %p.\n",  flag, from, to, error );
+ 
+     if (!from) return STATUS_ACCESS_VIOLATION;
+ 
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
+ 
+ /* The bypass stays disabled until the platform's TSC has been independently
+  * validated on every allowed CPU. A frequency override alone is insufficient. */
+ #include "../pw_qpc_clock.h"
+ NTSTATUS ps5_qpc_anchor( void *args )
+ {
+ #if defined(__PROSPERO__) && defined(__x86_64__)
+     struct pw_qpc_anchor *anchor = args;
+     const char *verified = getenv( "PW_QPC_TSC_VALIDATED" );
+     const char *text = getenv( "PW_QPC_TSC_HZ" );
+     uint64_t hz = 0, t0, t1, counter;
+-    unsigned lo, hi;
++    unsigned lo, hi, tries = 200;
+     if (!verified || strcmp( verified, "1" ) || !text || !*text) return STATUS_NOT_SUPPORTED;
+     for (; *text; ++text)
+     {
+         if (*text < '0' || *text > '9' || hz > (PW_QPC_MAX_TSC_HZ - (*text - '0')) / 10)
+             return STATUS_NOT_SUPPORTED;
+         hz = hz * 10 + (*text - '0');
+     }
+     if (hz < PW_QPC_MIN_TSC_HZ) return STATUS_NOT_SUPPORTED;
+-    __asm__ volatile( "lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory" );
+-    t0 = ((uint64_t)hi << 32) | lo;
+-    counter = monotonic_counter();
+-    __asm__ volatile( "lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory" );
+-    t1 = ((uint64_t)hi << 32) | lo;
+-    if (t1 < t0 || t1 - t0 > hz / 200000) return STATUS_RETRY;
++    /* The caller makes a new anchor every second and stops using the TSC for good when it doesn't get one, so an
++     * interrupt between the two readings is a reason to take them again. */
++    do
++    {
++        if (!tries--) return STATUS_RETRY;
++        __asm__ volatile( "lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory" );
++        t0 = ((uint64_t)hi << 32) | lo;
++        counter = monotonic_counter();
++        __asm__ volatile( "lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory" );
++        t1 = ((uint64_t)hi << 32) | lo;
++    } while (t1 < t0 || t1 - t0 > hz / 200000);
+     if (!pw_qpc_make_anchor( anchor, t0 + (t1 - t0) / 2, counter, hz, 1 ))
+         return STATUS_NOT_SUPPORTED;
+     return STATUS_SUCCESS;
+ #else
+     (void)args;
+     return STATUS_NOT_SUPPORTED;
+ #endif
+ }

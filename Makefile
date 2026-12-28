@@ -311,6 +311,7 @@ test: $(addprefix $(BUILD)/,$(TESTS)) $(BUILD)/classify_x86 $(BUILD)/dbt_differe
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_resampler_time_base.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_credentials_without_mount_manager.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_unused_process_ids.py
+	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_qpc_anchor_retry.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_media_source_stop.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_dc_sysmem.py
 	CC="$(CC)" CFLAGS="$(CFLAGS)" python3 tests/test_wine_missing_program.py
