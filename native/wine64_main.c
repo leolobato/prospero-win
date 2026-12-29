@@ -48,6 +48,8 @@
 #include "pw_data_mount.h"
 #include "pw_file_limits.h"
 #include "pw_helper_ps5.h"
+#include "pw_trophy_ps5.h"
+#include "pw_gbe_achievements.h"
 #include "pw_audio_ps5.h"
 #include "pw_audio_in_ps5.h"
 #include "pw_audio_route.h"
@@ -1419,6 +1421,103 @@ static int helper_message(const char *text)
     PS5LOG_LOG("PW_WINE64 helper message bytes=%zu notify=%d", strlen(text), rc);
     return rc;
 }
+
+static void trophy_log(const char *line)
+{
+    PS5LOG_LOG("PW_WINE64 %s", line);
+}
+
+static int trophy_fallback(const char *text)
+{
+    return title_notify("", text);
+}
+
+static int helper_trophy(const PwTrophyEvent *event)
+{
+    const int queued = pw_trophy_ps5_post(event);
+
+    PS5LOG_LOG("PW_WINE64 helper trophy kind=%s queued=%d",
+               event && event->kind == PW_TROPHY_KIND_PLATINUM ? "platinum" : "unlock", queued);
+    return queued;
+}
+
+static void gbe_trophy(const PwTrophyEvent *event, void *context)
+{
+    const int queued = pw_trophy_ps5_post(event);
+
+    (void)context;
+    PS5LOG_LOG("PW_WINE64 offline trophy kind=%s queued=%d",
+               event && event->kind == PW_TROPHY_KIND_PLATINUM ? "platinum" : "unlock", queued);
+}
+
+#ifdef PW_TROPHY_TEST_MENU
+/* Validation helper: cycles through 3 realistic simulated trophy unlocks
+ * (real Steam badge, game logo icon0.png fallback, and Platinum 100%). */
+static void post_simulated_trophy(void)
+{
+    static unsigned step;
+    PwTrophyEvent ev;
+
+    memset(&ev, 0, sizeof(ev));
+    switch (step++ % 3u) {
+        case 0:
+            ev.kind = PW_TROPHY_KIND_UNLOCK;
+            snprintf(ev.api_name, sizeof(ev.api_name), "TEST_BADGE");
+            snprintf(ev.title, sizeof(ev.title), "Wake Up Call");
+            snprintf(ev.subtitle, sizeof(ev.subtitle), "Survive the manual override");
+            snprintf(ev.icon, sizeof(ev.icon),
+                     "https://shared.fastly.steamstatic.com/community_assets/images/apps/620/SURVIVE_CONTAINER_RIDE.jpg");
+            break;
+        case 1:
+            ev.kind = PW_TROPHY_KIND_UNLOCK;
+            snprintf(ev.api_name, sizeof(ev.api_name), "TEST_FALLBACK");
+            snprintf(ev.title, sizeof(ev.title), "Game Logo Fallback");
+            snprintf(ev.subtitle, sizeof(ev.subtitle), "Simulated trophy using game icon0.png");
+            break;
+        default:
+            ev.kind = PW_TROPHY_KIND_PLATINUM;
+            snprintf(ev.api_name, sizeof(ev.api_name), "TEST_PLATINUM");
+            snprintf(ev.title, sizeof(ev.title), "You Monster (100%%)");
+            snprintf(ev.subtitle, sizeof(ev.subtitle), "All achievements unlocked!");
+            snprintf(ev.icon, sizeof(ev.icon),
+                     "https://shared.fastly.steamstatic.com/community_assets/images/apps/620/WAKE_UP.jpg");
+            break;
+    }
+    PS5LOG_LOG("PW_WINE64 simulated trophy queued=%d kind=%s",
+               pw_trophy_ps5_post(&ev), ev.kind == PW_TROPHY_KIND_PLATINUM ? "platinum" : "unlock");
+}
+
+/* Watches <prefix>/drive_c/playden/test-trophy.txt once per second so a
+ * developer can drop a line via FTP to simulate an unlock live in-game. */
+static void poll_test_trophy(const char *prefix, uint64_t now_ms)
+{
+    static uint64_t next_ms;
+    char path[512];
+    int fd;
+
+    if (!prefix || !prefix[0] || now_ms < next_ms) return;
+    next_ms = now_ms + 1000u;
+    if (snprintf(path, sizeof(path), "%s/drive_c/playden/test-trophy.txt", prefix) >= (int)sizeof(path))
+        return;
+    fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    {
+        char buf[1024];
+        const ssize_t got = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        unlink(path);
+        if (got > 0) {
+            PwTrophyEvent ev;
+            buf[got] = '\0';
+            if (pw_trophy_record_parse(buf, (size_t)got, &ev)) {
+                (void)pw_trophy_ps5_post(&ev);
+                return;
+            }
+        }
+        post_simulated_trophy();
+    }
+}
+#endif
 
 static void input_switch_notify(const char *label)
 {
@@ -3072,6 +3171,7 @@ int main(int argc, char **argv)
                 .log = helper_log,
                 .notify = helper_notify,
                 .message = helper_message,
+                .trophy = helper_trophy,
             };
             if (set_hook && helper_state.wine_dlopen && wine_dlsym_fn) {
                 extra[config.extra_env_count++] = (PwWineStartEnv){ "PW_SECTIONS_FLEXIBLE", "1" };
@@ -3099,7 +3199,22 @@ int main(int argc, char **argv)
                    file_limits.hard_after, file_limits.get_errno, file_limits.set_errno,
                    park_files && *park_files ? park_files : "-", cached_files && *cached_files ? cached_files : "-");
     }
+    PwGbeAchievements gbe_achievements;
+    memset(&gbe_achievements, 0, sizeof(gbe_achievements));
     if (status == PW_OK) {
+        PwTrophyPs5Config trophy_cfg = {
+            .title_id = title_id,
+            .prefix = prefix,
+            .log = trophy_log,
+            .fallback_notify = trophy_fallback,
+        };
+        pw_trophy_ps5_init(&trophy_cfg);
+        /* Offline mode (no Steam helper): watch gbe_fork's achievements.json. */
+        if (per_game_mode && title_launch.app_id && (!game || !game->helper_program[0])) {
+            pw_gbe_achievements_init(&gbe_achievements, prefix, title_launch.app_id);
+            PS5LOG_LOG("PW_WINE64 offline trophy watcher active=%d app=%u meta=%zu",
+                       gbe_achievements.active, title_launch.app_id, gbe_achievements.meta_count);
+        }
         status = pw_wine_start_run(&start, &config, &ops);
         PS5LOG_LOG("PW_WINE64 run status=%d", status);
     }
@@ -3198,6 +3313,11 @@ int main(int argc, char **argv)
         const int helper_asks = helper_session && pad_status == PW_OK && post_input;
         if (helper_session)
             pw_helper_session_poll(&helper_state.helper, &helper_state.config, now / 1000000u, helper_asks);
+        else if (gbe_achievements.active)
+            pw_gbe_achievements_poll(&gbe_achievements, now / 1000000u, gbe_trophy, NULL);
+#ifdef PW_TROPHY_TEST_MENU
+        poll_test_trophy(prefix, now / 1000000u);
+#endif
         /* Each time the pad comes and goes (the system overlay, a drop out),
          * what the reads said, so a lost controller shows in the report. */
         if (pad_read && (int)(pad.core.connected | pad.intercepted << 1) != pad_seen) {
@@ -3262,6 +3382,10 @@ int main(int argc, char **argv)
                 neutral = view.neutral;
                 if (view.action == PW_GAME_MENU_ACTION_KEYBOARD && osk_status == PW_OK)
                     pw_osk_open(&osk);
+#ifdef PW_TROPHY_TEST_MENU
+                else if (view.action == PW_GAME_MENU_ACTION_TEST_TROPHY)
+                    post_simulated_trophy();
+#endif
             }
             if (osk_status == PW_OK) {
                 PwOskView view;
@@ -3776,6 +3900,7 @@ int main(int argc, char **argv)
             }
         }
     }
+    pw_gbe_achievements_close(&gbe_achievements);
     PS5LOG_LOG("PW_WINE64 done status=%d stage=%d", status, start.stage);
     if (status != PW_OK) {
         if (per_game_mode) (void)pw_title_session_failed(&title_session, 1, status);

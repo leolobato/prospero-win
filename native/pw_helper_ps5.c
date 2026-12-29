@@ -223,6 +223,7 @@ static void write_whole(const PwHelperConfig *config, const char *path, const ch
 static void session_begin(const PwHelperConfig *config, PwHelperSession *session)
 {
     char say_path[sizeof(session->say)];
+    char trophy_path[sizeof(session->trophy)];
     int fd;
 
     memset(session, 0, sizeof(*session));
@@ -234,6 +235,19 @@ static void session_begin(const PwHelperConfig *config, PwHelperSession *session
     }
     unlink(session->ask);
     unlink(session->answer);
+    if (beside_ready(trophy_path, sizeof(trophy_path), config->ready_path, ".trophy")) {
+        if (config->trophy) {
+            fd = open(trophy_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                close(fd);
+                memcpy(session->trophy, trophy_path, sizeof(trophy_path));
+            } else {
+                say(config, "helper: no trophy file errno=%d", errno);
+            }
+        } else {
+            unlink(trophy_path);
+        }
+    }
     if (!config->message) {
         unlink(say_path);
         return;
@@ -276,9 +290,10 @@ void pw_helper_session_poll(PwHelper *helper, const PwHelperConfig *config, uint
     struct stat st;
     int fd;
 
-    if (!session->say[0] || !config->message || now_ms < session->next_look_ms) return;
+    if ((!session->say[0] || !config->message) && (!session->trophy[0] || !config->trophy)) return;
+    if (now_ms < session->next_look_ms) return;
     session->next_look_ms = now_ms + 250u;
-    if (can_ask && !session->can_ask) {
+    if (session->say[0] && config->message && can_ask && !session->can_ask) {
         fd = open(session->answer, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
             close(fd);
@@ -286,6 +301,31 @@ void pw_helper_session_poll(PwHelper *helper, const PwHelperConfig *config, uint
             say(config, "helper: the program may ask the player");
         }
     }
+
+    /* Rich trophy unlocks from <ready>.trophy, dispatched to the official PS5
+     * trophy notification queue independently of .say rate limits. */
+    if (session->trophy[0] && config->trophy && (fd = open(session->trophy, O_RDONLY | O_NOFOLLOW)) >= 0) {
+        ssize_t got;
+        size_t at = 0;
+
+        if (fstat(fd, &st) == 0 && (size_t)st.st_size < session->trophied) session->trophied = 0;
+        got = pread(fd, buffer, sizeof(buffer), (off_t)session->trophied);
+        close(fd);
+        if (got > 0) {
+            while (at < (size_t)got) {
+                const char *nl = memchr(buffer + at, '\n', (size_t)got - at);
+                PwTrophyEvent ev;
+                if (!nl) break;
+                const size_t len = (size_t)(nl - (buffer + at));
+                if (len > 0 && pw_trophy_record_parse(buffer + at, len, &ev))
+                    (void)config->trophy(&ev);
+                at = (size_t)(nl - buffer) + 1;
+            }
+            session->trophied += at ? at : (got == (ssize_t)sizeof(buffer) ? (size_t)got : 0);
+        }
+    }
+
+    if (!session->say[0] || !config->message) return;
 
     /* Messages: the whole lines added since the last look. A file emptied
      * since is read from its start; a line longer than the buffer is skipped. */

@@ -26,6 +26,7 @@
 #include <stdint.h>
 
 #include "../src/pw_helper_channel.h"
+#include "../src/pw_trophy_notify.h"
 
 typedef struct PwHelperConfig {
     const char *title_id;
@@ -48,12 +49,17 @@ typedef struct PwHelperConfig {
      * notification; NULL gives the program no files to reach the player. The
      * text is the program's: it goes to the screen, not the log. */
     int (*message)(const char *text);
+    /* Shows a rich trophy unlock event from <ready>.trophy while the game
+     * runs; NULL leaves <ready>.trophy absent so the helper falls back. */
+    int (*trophy)(const PwTrophyEvent *event);
 } PwHelperConfig;
 
 /* The program's messages and question while the game runs. */
 typedef struct PwHelperSession {
     char say[512], ask[512], answer[512];   /* "" when the title has no such file */
+    char trophy[512];                       /* <ready>.trophy when config->trophy is set */
     size_t said;                /* bytes of say already shown */
+    size_t trophied;            /* bytes of trophy already read */
     uint64_t next_look_ms;
     uint64_t last_id;           /* the last question taken from ask */
     uint64_t open_id;           /* the question the player can answer now, 0 for none */

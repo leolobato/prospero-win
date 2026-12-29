@@ -939,3 +939,13 @@ wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers
 wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch
 wine/patches/1078-ntdll-refuse-process-ids-the-server-never-handed-out.patch
 wine/patches/1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch
+native/notify_relay/notify_relay.c
+native/pw_gbe_achievements.c
+native/pw_gbe_achievements.h
+native/pw_trophy_ps5.c
+native/pw_trophy_ps5.h
+src/pw_trophy_notify.c
+src/pw_trophy_notify.h
+tests/test_pw_gbe_achievements.c
+tests/test_pw_trophy_notify.c
+tests/test_pw_trophy_ps5.c

@@ -257,7 +257,20 @@ else
 fi
 build_id=$source_revision
 [[ $source_dirty == false ]] || build_id="$build_id-dirty"
+# Build the embedded notification relay payload (loaded by elfldr on
+# 127.0.0.1:9021 when libSceNotification.sprx is refused inside the title).
+notify_relay_flag=()
+if [[ -n ${PW_NOTIFY_RELAY_ELF:-} ]]; then
+    notify_relay_flag=(-DPW_NOTIFY_RELAY_ELF=\""$PW_NOTIFY_RELAY_ELF"\")
+elif [[ -x "$sdk/bin/prospero-clang" ]]; then
+    PS5_PAYLOAD_SDK="$sdk" "$sdk/bin/prospero-clang" -Wall -Wextra -Werror -O2 \
+        -o "$build/notify_relay.elf" "$root/native/notify_relay/notify_relay.c" \
+        -lSceNotification
+    notify_relay_flag=(-DPW_NOTIFY_RELAY_ELF=\""$build/notify_relay.elf"\")
+fi
+
 common=(-DPW_BUILD_ID=\""$build_id"\" -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections
+        ${notify_relay_flag[@]+"${notify_relay_flag[@]}"}
         -I"$root/include" -I"$root/src" -I"$root/native"
         -I"$root/native/ps5log"
         -I"$root/third_party/mbedtls-publication/include"
@@ -270,11 +283,14 @@ common=(-DPW_BUILD_ID=\""$build_id"\" -O2 -Wall -Wextra -Werror -ffunction-secti
         -DPW_WINE64_ROOT_DATA=\""$data_root"\"
         -DPW_WINE64_ROOT_SANDBOX=\""/download0/${data_root##*/}"\"
         -DPW_TITLE_PROBE="$title_probe")
+if [[ ${PW_TROPHY_TEST_MENU:-0} == 1 ]]; then
+    common+=(-DPW_TROPHY_TEST_MENU=1)
+fi
 
 sources=(
     native/wine64_main.c native/pw_diagnostics.c native/pw_audio_ps5.c native/pw_audio_in_ps5.c native/pw_pad_ps5.c native/pw_rumble.c native/pw_agc_ps5.c
     native/pw_agc_submit_lifecycle.c native/pw_videoout_ps5.c native/pw_data_mount.c
-    native/pw_lapy_elevation.c native/pw_file_limits.c native/pw_helper_ps5.c
+    native/pw_lapy_elevation.c native/pw_file_limits.c native/pw_helper_ps5.c native/pw_trophy_ps5.c native/pw_gbe_achievements.c
     native/pw_wine_display.c native/pw_wine_library.c native/pw_hid_ps5.c native/pw_osk_ps5.c
     native/pw_wine_prefix.c
     src/pw_result.c src/pw_wine_start.c src/pw_wine_launch.c src/pw_game_profile.c src/pw_steam_view.c src/pw_prefix_temp.c
@@ -283,7 +299,7 @@ sources=(
     src/pw_title_publication.c src/pw_publication_sha256.c
     third_party/mbedtls-publication/library/sha256.c
     src/pw_app_profile.c src/pw_profile_catalog.c src/pw_launcher_render.c src/pw_present.c
-    src/pw_pad.c src/pw_game_menu.c src/pw_invite_prompt.c src/pw_helper_notify.c src/pw_helper_channel.c src/pw_input_switch.c src/pw_input_map.c src/pw_osk.c src/pw_hid.c src/pw_spinner.c src/pw_script_input.c
+    src/pw_pad.c src/pw_game_menu.c src/pw_invite_prompt.c src/pw_helper_notify.c src/pw_helper_channel.c src/pw_trophy_notify.c src/pw_input_switch.c src/pw_input_map.c src/pw_osk.c src/pw_hid.c src/pw_spinner.c src/pw_script_input.c
     src/pw_tsc_calibrate.c src/pw_audio_route.c src/pw_audio_mix.c
     wine/ps5/pw_wine_prx.c
 )

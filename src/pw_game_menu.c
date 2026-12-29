@@ -4,8 +4,20 @@
 
 /* Lines in order; only those with an action can take the cursor. Without
  * the console's keyboard its line says there is nothing else yet. */
-enum { ACTION_NONE, ACTION_CLOSE, ACTION_KEYBOARD };
+enum { ACTION_NONE, ACTION_CLOSE, ACTION_KEYBOARD, ACTION_TEST_TROPHY };
 typedef struct MenuLine { const char *text; int action; } MenuLine;
+#ifdef PW_TROPHY_TEST_MENU
+static const MenuLine with_keyboard[] = {
+    { "Keyboard input", ACTION_KEYBOARD },
+    { "Test trophy notification", ACTION_TEST_TROPHY },
+    { "Close", ACTION_CLOSE },
+};
+static const MenuLine without_keyboard[] = {
+    { "No cheats for this game yet", ACTION_NONE },
+    { "Test trophy notification", ACTION_TEST_TROPHY },
+    { "Close", ACTION_CLOSE },
+};
+#else
 static const MenuLine with_keyboard[] = {
     { "Keyboard input", ACTION_KEYBOARD },
     { "Close", ACTION_CLOSE },
@@ -14,6 +26,7 @@ static const MenuLine without_keyboard[] = {
     { "No cheats for this game yet", ACTION_NONE },
     { "Close", ACTION_CLOSE },
 };
+#endif
 enum { LINE_COUNT = sizeof(with_keyboard) / sizeof(with_keyboard[0]) };
 _Static_assert(sizeof(without_keyboard) == sizeof(with_keyboard), "both menus have the same lines");
 
@@ -68,8 +81,11 @@ int pw_game_menu_tick(PwGameMenu *menu, uint32_t held, uint32_t pressed, uint32_
         if (pressed & PW_GAME_MENU_UP) menu->cursor = move(menu, menu->cursor, -1);
         if (pressed & PW_GAME_MENU_DOWN) menu->cursor = move(menu, menu->cursor, 1);
         if ((pressed & PW_GAME_MENU_CROSS) && selectable(menu, menu->cursor)) {
-            if (lines_of(menu)[menu->cursor].action == ACTION_KEYBOARD)
+            const int chosen = lines_of(menu)[menu->cursor].action;
+            if (chosen == ACTION_KEYBOARD)
                 view->action = PW_GAME_MENU_ACTION_KEYBOARD;
+            else if (chosen == ACTION_TEST_TROPHY)
+                view->action = PW_GAME_MENU_ACTION_TEST_TROPHY;
             menu->open = 0;             /* every entry closes the menu */
         }
     }

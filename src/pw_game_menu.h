@@ -23,7 +23,11 @@ typedef struct PwGameMenu {
 } PwGameMenu;
 
 /* What the picked line asks the title for. */
-enum { PW_GAME_MENU_ACTION_NONE = 0, PW_GAME_MENU_ACTION_KEYBOARD };
+enum {
+    PW_GAME_MENU_ACTION_NONE = 0,
+    PW_GAME_MENU_ACTION_KEYBOARD,
+    PW_GAME_MENU_ACTION_TEST_TROPHY
+};
 
 /* The pad as the game should see it this tick. */
 typedef struct PwGameMenuView {
