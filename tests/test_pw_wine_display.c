@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_frames(void)
@@ -13,9 +14,15 @@ static void test_frames(void)
     uint64_t seen = 0;
 
     for (size_t i = 0; i < sizeof(source); i++) source[i] = (uint8_t)i;
-    assert(pw_wine_frame_box_init(NULL, storage, 48) == -1);
-    assert(pw_wine_frame_box_init(&box, NULL, 48) == -1 && pw_wine_frame_box_init(&box, storage, 0) == -1);
-    assert(!pw_wine_frame_box_init(&box, storage, sizeof(storage)));
+    assert(pw_wine_frame_box_init(NULL, storage, 48, 4, 3, PW_PRESENT_SCALE_FIT) == -1);
+    assert(pw_wine_frame_box_init(&box, NULL, 48, 4, 3, PW_PRESENT_SCALE_FIT) == -1);
+    /* The storage holds a frame of the screen, or the box is refused. */
+    assert(pw_wine_frame_box_init(&box, storage, 0, 4, 3, PW_PRESENT_SCALE_FIT) == -1);
+    assert(pw_wine_frame_box_init(&box, storage, 47, 4, 3, PW_PRESENT_SCALE_FIT) == -1);
+    assert(pw_wine_frame_box_init(&box, storage, 48, 0, 3, PW_PRESENT_SCALE_FIT) == -1);
+    assert(pw_wine_frame_box_init(&box, storage, 48, 4, 0, PW_PRESENT_SCALE_FIT) == -1);
+    assert(pw_wine_frame_box_init(&box, storage, 48, 0xffffffffu, 0xffffffffu, PW_PRESENT_SCALE_FIT) == -1);
+    assert(!pw_wine_frame_box_init(&box, storage, sizeof(storage), 4, 3, PW_PRESENT_SCALE_FIT));
     assert(pw_wine_frame_box_take(&box, &seen, out, sizeof(out), &view) == 0);
 
     /* Rows are packed: a 3x2 frame with a 16-byte stride keeps 12 bytes a row. */
@@ -33,14 +40,14 @@ static void test_frames(void)
     assert(pw_wine_frame_box_take(&box, &seen, out, sizeof(out), &view) == 1 && seen == 3);
     assert(view.width == 2 && view.height == 1 && !memcmp(out, source + 4, 8));
 
-    /* Refusals: invalid, stride below a row, larger than the box. */
+    /* Refusals: invalid, stride below a row. The first one's size is kept. */
     assert(pw_wine_frame_box_put(&box, NULL, 1, 1, 4) == -1);
     assert(pw_wine_frame_box_put(&box, source, 0, 1, 4) == -1);
     assert(pw_wine_frame_box_put(&box, source, 1, 0, 4) == -1);
     assert(pw_wine_frame_box_put(&box, source, 2, 1, 4) == -1);
-    assert(pw_wine_frame_box_put(&box, source, 4, 4, 16) == -1);
     assert(pw_wine_frame_box_put(&box, source, 0x40000000u, 2, 0xffffffffu) == -1);
-    assert(box.rejected == 6 && box.sequence == 3);
+    assert(box.rejected == 5 && box.sequence == 3);
+    assert(box.rejected_width == 1 && box.rejected_height == 1);
     assert(pw_wine_frame_box_put(NULL, source, 1, 1, 4) == -1);
     assert(pw_wine_frame_box_take(&box, NULL, out, sizeof(out), &view) == -1);
     assert(pw_wine_frame_box_take(&box, &seen, NULL, sizeof(out), &view) == -1);
@@ -50,6 +57,71 @@ static void test_frames(void)
     pw_wine_frame_box_destroy(NULL);
     assert(pw_wine_frame_box_put(&box, source, 1, 1, 4) == -1);
     assert(pw_wine_frame_box_take(&box, &seen, out, sizeof(out), &view) == -1);
+}
+
+/* A frame larger than the box is kept reduced to the screen, and shows the
+ * pixels the whole frame would have. */
+static void test_large_frames(int mode)
+{
+    enum { SCREEN_W = 1920, SCREEN_H = 1080, BOX = 1920 * 1200 * 4 };
+    static const struct { uint32_t width, height, kept_width, kept_height; } sizes[] = {
+        { 1920, 1200, 1920, 1200 },               /* the most the box keeps as it is */
+        { 1920, 1201, 1726, 1080 },
+        { 2560, 1440, 1920, 1080 }, { 3840, 2160, 1920, 1080 },
+        { 2880, 2160, 1440, 1080 },               /* a 4:3 window on a 3840x2160 desktop */
+        { 3840, 1600, 1920, 800 }, { 2160, 3840, 607, 1080 },
+    };
+    uint8_t *storage = malloc(BOX), *out = malloc(BOX);
+    uint32_t *source = malloc((3840u + 16u) * 3840u * 4u);
+    uint8_t *direct = malloc(SCREEN_W * SCREEN_H * 4), *kept = malloc(SCREEN_W * SCREEN_H * 4);
+    PwWineFrameBox box;
+    PwPresentView view;
+    uint64_t seen = 0;
+    /* Whole-pixel scaling can't shrink: such a frame is shown fitted. */
+    const int as = mode == PW_PRESENT_SCALE_INTEGER ? PW_PRESENT_SCALE_FIT : mode;
+
+    assert(storage && out && source && direct && kept);
+    assert(!pw_wine_frame_box_init(&box, storage, BOX, SCREEN_W, SCREEN_H, mode));
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        const uint32_t width = sizes[i].width, height = sizes[i].height, pitch = width + 16u;
+
+        for (uint32_t y = 0; y < height; y++)
+            for (uint32_t x = 0; x < pitch; x++)
+                source[(size_t)y * pitch + x] = x < width ? y << 12 | x : 0xffffffffu;
+        assert(!pw_wine_frame_box_put(&box, source, width, height, pitch * 4u));
+        assert(box.source_width == width && box.source_height == height);
+        assert(pw_wine_frame_box_take(&box, &seen, out, BOX, &view) == 1 && seen == i + 1);
+        if (i && mode == PW_PRESENT_SCALE_STRETCH)
+            assert(view.width == SCREEN_W && view.height == SCREEN_H);
+        else assert(view.width == sizes[i].kept_width && view.height == sizes[i].kept_height);
+        assert(view.stride == view.width * 4u && view.bytes == view.stride * view.height);
+
+        const PwPresentFrame whole = { (const uint8_t *)source, width, height, pitch * 4u,
+                                       PW_PRESENT_BGRX8 };
+        const PwPresentFrame reduced = { view.pixels, view.width, view.height, view.stride,
+                                         PW_PRESENT_BGRX8 };
+        const PwPresentTarget to_direct = { direct, SCREEN_W, SCREEN_H, SCREEN_W * 4,
+                                            SCREEN_W * SCREEN_H * 4 };
+        const PwPresentTarget to_kept = { kept, SCREEN_W, SCREEN_H, SCREEN_W * 4,
+                                          SCREEN_W * SCREEN_H * 4 };
+        assert(pw_present_scale(&whole, as, 0, &to_direct, NULL) == PW_OK);
+        /* 1920x1200, kept whole, is still too tall for whole-pixel scaling. */
+        assert(pw_present_scale(&reduced, i ? mode : as, 0, &to_kept, NULL) == PW_OK);
+        assert(!memcmp(direct, kept, SCREEN_W * SCREEN_H * 4));
+    }
+    PwWineFrameStats stats;
+    pw_wine_frame_box_stats(&box, &stats);
+    assert(stats.sequence == sizeof(sizes) / sizeof(sizes[0]) && !stats.rejected);
+    assert(stats.source_width == 2160 && stats.source_height == 3840 && !stats.rejected_width);
+    assert(stats.width == view.width && stats.height == view.height);
+    pw_wine_frame_box_destroy(&box);
+    pw_wine_frame_box_stats(&box, &stats);
+    assert(!stats.sequence && !stats.width);
+    free(storage);
+    free(out);
+    free(source);
+    free(direct);
+    free(kept);
 }
 
 /* Wine's threads put while the title's thread takes. */
@@ -75,7 +147,7 @@ static void test_threads(void)
     uint32_t out[4], last = 0;
     uint64_t seen = 0;
 
-    assert(!pw_wine_frame_box_init(&shared, shared_storage, sizeof(shared_storage)));
+    assert(!pw_wine_frame_box_init(&shared, shared_storage, sizeof(shared_storage), 2, 2, PW_PRESENT_SCALE_FIT));
     assert(!pthread_create(&thread, NULL, producer, NULL));
     while (last < 2000) {
         if (pw_wine_frame_box_take(&shared, &seen, (uint8_t *)out, sizeof(out), &view) != 1)
@@ -689,6 +761,9 @@ static void test_dialog_keys(void)
 int main(void)
 {
     test_frames();
+    test_large_frames(PW_PRESENT_SCALE_FIT);
+    test_large_frames(PW_PRESENT_SCALE_INTEGER);
+    test_large_frames(PW_PRESENT_SCALE_STRETCH);
     test_threads();
     test_inputs();
     test_pointer();

@@ -316,9 +316,9 @@ static unsigned exec_chain_depth;           /* N of the chain=N this start came 
 static char exec_chain_arguments[PW_APP_ARGUMENTS_CAPACITY];
 static char exec_chain_cwd[PW_APP_PATH_CAPACITY];
 
-/* The largest desktop shown: Wine's PS5 driver defaults to 800x600
- * (WINE_PS5_DESKTOP overrides, 1920x1080 for Warcraft III); bigger frames
- * are counted and dropped. */
+/* The largest frame kept as it is: Wine's PS5 driver defaults to 800x600
+ * (WINE_PS5_DESKTOP overrides, up to 3840x2160); a bigger one is reduced to
+ * the screen as it is kept. */
 enum { PW_WINE64_MAX_FRAME = 1920 * 1200 * 4, PW_WINE64_TICK_US = 16000,
        /* How long the pads of users signed in at start get to report a first
         * sample before Wine starts. */
@@ -2874,7 +2874,8 @@ int main(int argc, char **argv)
             uint8_t *storage = mmap(NULL, 2u * PW_WINE64_MAX_FRAME, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANON, -1, 0);
             if (storage != MAP_FAILED &&
-                pw_wine_frame_box_init(&frames, storage, PW_WINE64_MAX_FRAME) == 0) {
+                pw_wine_frame_box_init(&frames, storage, PW_WINE64_MAX_FRAME, PW_VIDEOOUT_PS5_WIDTH,
+                                       PW_VIDEOOUT_PS5_HEIGHT, scaling) == 0) {
                 frame_shown = storage + PW_WINE64_MAX_FRAME;
                 if (set_present) set_present(wine_present, NULL);
             }
@@ -3708,15 +3709,19 @@ int main(int argc, char **argv)
         }
         if (tick % 60 == 0) {
             uint64_t v[16] = { 0 };
+            PwWineFrameStats frame_stats;
 
+            pw_wine_frame_box_stats(&frames, &frame_stats);
             PS5LOG_LOG("PW_WINE64 alive tick=%llu sink_calls=%lu frames_put=%llu shown=%llu "
                        "rejected=%llu last=%ux%u inputs=%llu refused=%llu vk_shown=%llu vk_busy=%llu "
-                       "cpu_ms=%llu audio=%lu audible=%lu",
-                       (unsigned long long)tick, sink_calls, (unsigned long long)frames.sequence,
-                       (unsigned long long)shown, (unsigned long long)frames.rejected,
-                       frames.width, frames.height, (unsigned long long)posted,
+                       "cpu_ms=%llu audio=%lu audible=%lu source=%ux%u first_rejected=%ux%u",
+                       (unsigned long long)tick, sink_calls, (unsigned long long)frame_stats.sequence,
+                       (unsigned long long)shown, (unsigned long long)frame_stats.rejected,
+                       frame_stats.width, frame_stats.height, (unsigned long long)posted,
                        (unsigned long long)refused, (unsigned long long)vulkan_frames.shown,
-                       (unsigned long long)vulkan_frames.busy, cpu_ms(), audio_grains, audio_audible);
+                       (unsigned long long)vulkan_frames.busy, cpu_ms(), audio_grains, audio_audible,
+                       frame_stats.source_width, frame_stats.source_height, frame_stats.rejected_width,
+                       frame_stats.rejected_height);
             if (game && game->display.hud == PW_GAME_HUD_FULL)
                 hud_memory_tick(&hud_memory, start.descriptor, start.memory_stats, tick / 60);
             if (start.virtual_stats && tick % 300 == 0) {

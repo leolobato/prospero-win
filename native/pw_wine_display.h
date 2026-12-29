@@ -5,7 +5,8 @@
  * The title's side of Wine's PS5 user driver (wine/ps5/pw_wine_sink.h).
  *
  * win32u hands each frame to the present sink on one of Wine's threads. The
- * sink only copies it into a PwWineFrameBox; the title's own thread takes the
+ * sink only copies it into a PwWineFrameBox, a frame larger than the box
+ * reduced to the screen; the title's own thread takes the
  * newest frame and shows it, so the display backend never runs on a Wine
  * thread and a slow flip never stalls Wine. The same thread reads the pad and
  * turns it into Wine input with the game profile's bindings: buttons send
@@ -27,18 +28,33 @@ typedef struct PwWineFrameBox {
     pthread_mutex_t lock;
     uint8_t *pixels;              /* the caller's storage; rows packed, width * 4 bytes */
     size_t capacity;
-    uint32_t width, height;
+    uint32_t screen_width, screen_height;
+    int scaling;                  /* PW_PRESENT_SCALE_*, how the box is shown */
+    uint32_t width, height;       /* the newest frame as kept */
+    uint32_t source_width, source_height;         /* and as Wine sent it */
+    uint32_t rejected_width, rejected_height;     /* the first frame rejected */
     uint64_t sequence;            /* frames put */
-    uint64_t rejected;            /* too large, or invalid */
+    uint64_t rejected;            /* invalid */
 } PwWineFrameBox;
+
+/* The box's counters and sizes, for the log. */
+typedef struct PwWineFrameStats {
+    uint64_t sequence, rejected;
+    uint32_t width, height, source_width, source_height, rejected_width, rejected_height;
+} PwWineFrameStats;
 
 /* A box keeping frames of at most bytes (width * height * 4) in storage,
  * which the caller owns: a title's libc heap is too small for frames, so it
- * lends static memory. 0, or -1. */
-int pw_wine_frame_box_init(PwWineFrameBox *box, uint8_t *storage, size_t bytes);
+ * lends its own memory. bytes holds at least a frame of the screen the box
+ * is shown on, screen_width by screen_height, with scaling
+ * (PW_PRESENT_SCALE_*). 0, or -1. */
+int pw_wine_frame_box_init(PwWineFrameBox *box, uint8_t *storage, size_t bytes,
+                           uint32_t screen_width, uint32_t screen_height, int scaling);
 void pw_wine_frame_box_destroy(PwWineFrameBox *box);
-/* Keep a copy of a BGRA frame, top-down, stride in bytes. 0, or -1 when it
- * is invalid or larger than the box. */
+/* Keep a copy of a BGRA frame, top-down, stride in bytes. A frame larger
+ * than the box (a 2560x1440 or 3840x2160 desktop) is kept reduced to the
+ * screen, with the pixels the box's scaling would show of it; whole-pixel
+ * scaling can't shrink, so it reduces to fit. 0, or -1 when it is invalid. */
 int pw_wine_frame_box_put(PwWineFrameBox *box, const void *bgra, uint32_t width,
                           uint32_t height, uint32_t stride);
 /* When a frame newer than *seen was put, copy it into out (at most
@@ -46,6 +62,8 @@ int pw_wine_frame_box_put(PwWineFrameBox *box, const void *bgra, uint32_t width,
  * there is nothing new, -1 when out is too small. */
 int pw_wine_frame_box_take(PwWineFrameBox *box, uint64_t *seen, uint8_t *out,
                            size_t capacity, PwPresentView *view);
+/* The box's counters and sizes, all of one moment; zeros without a box. */
+void pw_wine_frame_box_stats(PwWineFrameBox *box, PwWineFrameStats *stats);
 
 /* Wine input for one pad batch's edges under a profile's bindings: a
  * release for each bound button in released, then a press for each in

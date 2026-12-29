@@ -2,13 +2,18 @@
 #include "pw_wine_display.h"
 #include <string.h>
 
-int pw_wine_frame_box_init(PwWineFrameBox *box, uint8_t *storage, size_t bytes)
+int pw_wine_frame_box_init(PwWineFrameBox *box, uint8_t *storage, size_t bytes,
+                           uint32_t screen_width, uint32_t screen_height, int scaling)
 {
-    if (!box || !storage || !bytes) return -1;
+    if (!box || !storage || !screen_width || !screen_height ||
+        bytes / 4u / screen_width < screen_height) return -1;
     memset(box, 0, sizeof(*box));
     if (pthread_mutex_init(&box->lock, NULL)) return -1;
     box->pixels = storage;
     box->capacity = bytes;
+    box->screen_width = screen_width;
+    box->screen_height = screen_height;
+    box->scaling = scaling;
     return 0;
 }
 
@@ -19,9 +24,34 @@ void pw_wine_frame_box_destroy(PwWineFrameBox *box)
     box->pixels = NULL;
 }
 
+/* The frame at the size it has on the screen, nearest neighbour, as the
+ * scanout's scaler picks its pixels: showing it is then a plain copy. */
+static void keep_reduced(PwWineFrameBox *box, const PwPresentFrame *frame,
+                         const PwPresentPlacement *shown)
+{
+    uint8_t *out = box->pixels;
+
+    for (uint32_t y = 0; y < shown->shown_height; y++) {
+        const uint8_t *source = frame->pixels +
+            (size_t)((uint64_t)y * frame->height / shown->shown_height) * frame->stride;
+
+        /* Column floor(x * width / shown_width), stepped without dividing. */
+        for (uint32_t x = 0, column = 0, remainder = 0; x < shown->shown_width; x++, out += 4) {
+            memcpy(out, source + (size_t)column * 4u, 4);
+            remainder += frame->width;
+            while (remainder >= shown->shown_width) {
+                remainder -= shown->shown_width;
+                column++;
+            }
+        }
+    }
+}
+
 int pw_wine_frame_box_put(PwWineFrameBox *box, const void *bgra, uint32_t width,
                           uint32_t height, uint32_t stride)
 {
+    const PwPresentFrame frame = { bgra, width, height, stride, PW_PRESENT_BGRX8 };
+    PwPresentPlacement shown = { .shown_width = width, .shown_height = height };
     size_t row, bytes;
 
     if (!box || !box->pixels) return -1;
@@ -29,15 +59,24 @@ int pw_wine_frame_box_put(PwWineFrameBox *box, const void *bgra, uint32_t width,
     bytes = row * height;
     pthread_mutex_lock(&box->lock);
     if (!bgra || !width || !height || stride < row || bytes / height != row ||
-        bytes > box->capacity) {
-        box->rejected++;
+        (bytes > box->capacity &&
+         pw_present_scale_placement(&frame, box->scaling == PW_PRESENT_SCALE_STRETCH ?
+                                    PW_PRESENT_SCALE_STRETCH : PW_PRESENT_SCALE_FIT,
+                                    box->screen_width, box->screen_height, &shown) != PW_OK)) {
+        if (!box->rejected++) {
+            box->rejected_width = width;
+            box->rejected_height = height;
+        }
         pthread_mutex_unlock(&box->lock);
         return -1;
     }
-    for (uint32_t y = 0; y < height; y++)
+    if (bytes > box->capacity) keep_reduced(box, &frame, &shown);
+    else for (uint32_t y = 0; y < height; y++)
         memcpy(box->pixels + y * row, (const uint8_t *)bgra + (size_t)y * stride, row);
-    box->width = width;
-    box->height = height;
+    box->width = shown.shown_width;
+    box->height = shown.shown_height;
+    box->source_width = width;
+    box->source_height = height;
     box->sequence++;
     pthread_mutex_unlock(&box->lock);
     return 0;
@@ -67,6 +106,17 @@ int pw_wine_frame_box_take(PwWineFrameBox *box, uint64_t *seen, uint8_t *out,
     }
     pthread_mutex_unlock(&box->lock);
     return status;
+}
+
+void pw_wine_frame_box_stats(PwWineFrameBox *box, PwWineFrameStats *stats)
+{
+    memset(stats, 0, sizeof(*stats));
+    if (!box || !box->pixels) return;
+    pthread_mutex_lock(&box->lock);
+    *stats = (PwWineFrameStats){ box->sequence, box->rejected, box->width, box->height,
+                                 box->source_width, box->source_height,
+                                 box->rejected_width, box->rejected_height };
+    pthread_mutex_unlock(&box->lock);
 }
 
 static size_t add_edges(const PwGameInput *input, uint32_t edges, uint32_t down,

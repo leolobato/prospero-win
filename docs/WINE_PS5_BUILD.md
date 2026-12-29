@@ -1578,13 +1578,15 @@ In a game, the title works as follows:
 5. It enters `__wine_main` for the chosen executable on its own
    thread (`src/pw_wine_start.c`).
 
-The present sink runs on Wine's threads and only copies the frame into a
+The present sink runs on Wine's threads and only keeps the frame in a
 `PwWineFrameBox` (`native/pw_wine_display.c`). The main thread shows the newest
-frame through `pw_videoout_ps5_present`, which scales it into the 1920x1080
+frame through `pw_videoout_ps5_present_scaled`, which scales it into the 1920x1080
 scanout and waits for the vblank. The same thread reads the pad and posts
 Pinball's keys with `pw_wine_post_input`: L1 and R1 flip, Cross plunges, the
-d-pad nudges, Options pauses and Square starts a new game. Frames up to 1280x1024 are shown; larger ones are
-counted as rejected.
+d-pad nudges, Options pauses and Square starts a new game. The box keeps frames
+of up to 1920x1200 pixels as they are; a larger one, from a 2560x1440 or
+3840x2160 desktop, is reduced to the 1920x1080 scanout as it is kept, the way
+the profile's scaling would show it.
 
 A game that presents with Vulkan scans out through the GPU driver's own
 video output, so the title hands its own over first. The driver calls
