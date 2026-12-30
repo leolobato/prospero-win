@@ -175,7 +175,7 @@ struct source_async_command
         struct { struct media_stream *stream; IUnknown *token; } request_sample;
     } u;
 };
-struct unknown { struct source_async_command command; struct unknown *next; };
+struct unknown { struct source_async_command command; struct unknown *next; int refs; };
 typedef struct { int unused; } IMFAsyncCallback;
 typedef struct { IUnknown *state; } IMFAsyncResult;
 typedef struct { int unused; } IMFMediaSource;
@@ -203,8 +203,16 @@ static struct media_source *impl_from_IMFMediaSource(IMFMediaSource *iface) { (v
 static struct media_source *impl_from_async_commands_callback_IMFAsyncCallback(IMFAsyncCallback *iface)
 { (void)iface; return &the_source; }
 static struct source_async_command *impl_from_async_command_IUnknown(IUnknown *iface) { return &iface->command; }
-static HRESULT IMFAsyncResult_GetState(IMFAsyncResult *result, IUnknown **state) { *state = result->state; return S_OK; }
-static void IUnknown_Release(IUnknown *iface) { (void)iface; }
+static void IUnknown_AddRef(IUnknown *iface) { __atomic_add_fetch(&iface->refs, 1, __ATOMIC_SEQ_CST); }
+static void IUnknown_Release(IUnknown *iface)
+{
+    if (iface && !__atomic_sub_fetch(&iface->refs, 1, __ATOMIC_SEQ_CST)) free(iface);
+}
+static HRESULT IMFAsyncResult_GetState(IMFAsyncResult *result, IUnknown **state)
+{
+    IUnknown_AddRef(*state = result->state);
+    return S_OK;
+}
 
 static bool stream_get_buffer(struct media_stream *stream, struct wg_parser_buffer *buffer)
 {
@@ -256,7 +264,7 @@ static HRESULT media_source_stop(struct media_source *source)
 }
 static void enqueue_token(struct media_stream *stream, IUnknown *token) { (void)stream; (void)token; }
 
-/* MFPutWorkItem on a serial queue: one worker runs the commands in order */
+/* MFPutWorkItem on a serial queue: one worker runs the commands in order. The queue holds a reference. */
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t queue_cond = PTHREAD_COND_INITIALIZER;
 static struct unknown *queue_head, **queue_tail = &queue_head;
@@ -264,6 +272,7 @@ static HRESULT source_async_commands_Invoke(IMFAsyncCallback *iface, IMFAsyncRes
 static HRESULT MFPutWorkItem(unsigned int queue, IMFAsyncCallback *callback, IUnknown *op)
 {
     (void)queue; (void)callback;
+    IUnknown_AddRef(op);
     pthread_mutex_lock(&queue_lock);
     op->next = NULL;
     *queue_tail = op;
@@ -276,6 +285,7 @@ static HRESULT source_create_async_op(enum source_async_op op, IUnknown **out)
 {
     if (!(*out = calloc(1, sizeof(**out)))) return E_FAIL;
     (*out)->command.op = op;
+    (*out)->refs = 1;
     return S_OK;
 }
 static void *worker(void *arg)
@@ -290,6 +300,7 @@ static void *worker(void *arg)
         if (!(queue_head = queue_head->next)) queue_tail = &queue_head;
         pthread_mutex_unlock(&queue_lock);
         source_async_commands_Invoke(&the_source.async_commands_callback, &result);
+        IUnknown_Release(result.state);
     }
     return NULL;
 }
@@ -322,6 +333,13 @@ static IUnknown *request(struct media_stream *stream)
     assert(source_create_async_op(SOURCE_ASYNC_REQUEST_SAMPLE, &op) == S_OK);
     op->command.u.request_sample.stream = stream;
     return op;
+}
+
+/* Queue a command and drop the caller's reference. */
+static void put(IUnknown *op)
+{
+    MFPutWorkItem(0, NULL, op);
+    IUnknown_Release(op);
 }
 
 /* Wait up to two seconds for the worker to run a stop. */
@@ -365,10 +383,10 @@ int main(int argc, char **argv)
         file_ends_after = 1;
         assert(!pthread_create(&thread, NULL, streaming, NULL));
         assert(!pthread_create(&thread, NULL, worker, NULL));
-        MFPutWorkItem(0, NULL, request(&video_stream));
-        MFPutWorkItem(0, NULL, request(&audio_stream));
-        MFPutWorkItem(0, NULL, request(&video_stream));
-        MFPutWorkItem(0, NULL, request(&audio_stream));
+        put(request(&video_stream));
+        put(request(&audio_stream));
+        put(request(&video_stream));
+        put(request(&audio_stream));
         for (int i = 0, ends = 0; i < 200 && ends < 2; i++)
         {
             usleep(10000);
@@ -386,13 +404,13 @@ int main(int argc, char **argv)
     /* Playback: the session read one video and two audio samples... */
     assert(!pthread_create(&thread, NULL, streaming, NULL));
     assert(!pthread_create(&thread, NULL, worker, NULL));
-    MFPutWorkItem(0, NULL, request(&video_stream));
-    MFPutWorkItem(0, NULL, request(&audio_stream));
-    MFPutWorkItem(0, NULL, request(&audio_stream));
+    put(request(&video_stream));
+    put(request(&audio_stream));
+    put(request(&audio_stream));
     /* ...then its video sink stopped asking while an audio request was out:
      * the next video buffer fills the video slot, the streaming thread waits
      * on it, and the audio request waits for audio that comes after it. */
-    MFPutWorkItem(0, NULL, request(&audio_stream));
+    put(request(&audio_stream));
     usleep(200000);
     pthread_mutex_lock(&source_cs);
     assert(audio_stream.samples == 2 && video_stream.samples == 1);
@@ -404,10 +422,10 @@ int main(int argc, char **argv)
          * requests queued between them must not wait behind the stop. */
         IUnknown *start;
         assert(source_create_async_op(SOURCE_ASYNC_START, &start) == S_OK);
-        MFPutWorkItem(0, NULL, start);
-        MFPutWorkItem(0, NULL, request(&audio_stream));
-        MFPutWorkItem(0, NULL, request(&video_stream));
-        MFPutWorkItem(0, NULL, request(&audio_stream));
+        put(start);
+        put(request(&audio_stream));
+        put(request(&video_stream));
+        put(request(&audio_stream));
     }
 
     /* The game closes the movie: the session stops the source. */
