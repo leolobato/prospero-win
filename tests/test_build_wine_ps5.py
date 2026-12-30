@@ -550,17 +550,15 @@ def check_vk_runtime_staging() -> None:
         (base / 'tools').mkdir()
         source = base / 'source'
         source.mkdir()
+        # Every header the script stages, read from its own cp lines.
+        copies = re.findall(r'^cp "\$root/([^"]+)" "\$tree/([^"]+)"', block, re.M)
+        assert copies and len(copies) == len(re.findall(r'^\s*cp\b', block, re.M)), block
         headers = []
-        for family, module, name in [('time', 'ntdll', 'pw_qpc_clock.h'),
-                                     ('menu', 'ntdll', 'pw_title_menu.h'),
-                                     ('menu', 'ntdll', 'pw_title_notify.h'),
-                                     ('input', 'win32u', 'pw_key_shared.h')]:
-            if f'wine/ps5/{family}/' not in block:
-                continue
-            original = base / f'wine/ps5/{family}/{name}'
+        for origin, staged in copies:
+            assert (ROOT / origin).is_file(), origin
+            original, target = base / origin, source / staged
             original.parent.mkdir(parents=True, exist_ok=True)
-            original.write_text(f'{family} shared ABI fixture\n')
-            target = source / f'dlls/{module}/{name}'
+            original.write_text(f'{origin} fixture\n')
             target.parent.mkdir(parents=True, exist_ok=True)
             headers.append((original, target))
         helper = base / 'tools/stage_vk_batch.py'
