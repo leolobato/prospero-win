@@ -14,20 +14,23 @@ crashing both normal in-game quits and exec-chain handovers
 (terminate is called(system) / CE-108255-1).
 
 Add pw_wine_set_exit_sink() matching __wine_ps5_set_output_sink() and
-pw_wine_set_present_sink(). When a title registers a sink,
-process_exit_wrapper() still closes fd_socket, atomically clears the
-sink so re-entry cannot loop, and calls the sink instead of exit().
-If no sink is set (or if the sink returns), it falls through to exit()
-as before.
+pw_wine_set_present_sink(). When a title registers a sink, the first
+thread that reaches process_exit_wrapper() closes fd_socket and calls the
+sink instead of exit(). Other threads that get there wait for it: going on
+to exit() would run the same destructors and end the process in the middle
+of the title's report or handover, and closing fd_socket again could close
+a file the title has opened since. If the sink returns, or calls back into
+process_exit_wrapper(), that thread leaves through exit(). With no sink
+set nothing changes.
 ---
- dlls/ntdll/unix/server.c | 10 ++++++++++
- 1 file changed, 10 insertions(+)
+ dlls/ntdll/unix/server.c | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
 index 06eb740..e7bf54f 100644
 --- a/dlls/ntdll/unix/server.c
 +++ b/dlls/ntdll/unix/server.c
-@@ -1592,9 +1592,19 @@ static void init_teb_data( struct thread_data *data )
+@@ -1592,9 +1592,27 @@ static void init_teb_data( struct thread_data *data )
   *
   * Close server socket and exit process normally.
   */
@@ -40,10 +43,19 @@ index 06eb740..e7bf54f 100644
 +
  void process_exit_wrapper( int status )
  {
-+    void (*sink)( int status ) = __atomic_exchange_n( &exit_sink, NULL, __ATOMIC_ACQ_REL );
+-    close( fd_socket );
++    static pthread_t exit_thread;  /* the thread that called the sink */
++    void (*sink)( int status ) = __atomic_load_n( &exit_sink, __ATOMIC_ACQUIRE );
++    pthread_t self = pthread_self(), first = 0;
 +
-     close( fd_socket );
-+    if (sink) sink( status );
++    if (sink && !__atomic_compare_exchange_n( &exit_thread, &first, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) &&
++        !pthread_equal( first, self ))
++        for (;;) usleep( 100000 );
++    if (!first)
++    {
++        close( fd_socket );
++        if (sink) sink( status );
++    }
      exit( status );
  }
  

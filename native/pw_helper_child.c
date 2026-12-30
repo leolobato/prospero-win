@@ -346,6 +346,7 @@ __attribute__((visibility("default"))) void _start(void *parameters, void *teard
     mailbox->answer = PW_HELPER_ANSWER_STARTED;
 
     /* Wine's threads carry on; the program's ExitProcess ends this process
-     * through exit(). The title's end ends it too. */
+     * through exit(): it registers no exit sink (patch 1083), and it loads no
+     * graphics modules. The title's end ends it too. */
     for (;;) sleep(3600);
 }

@@ -1547,11 +1547,12 @@ static void return_to_home(void)
 static PwPadPlayers players;
 static int players_stop, players_stopped;
 
-/* Wine ends the process with exit() when its last program ends. A generic
- * title returns to its catalog; a per-game title records the observation and
- * returns to Home. The callback does not carry Wine's exit status. */
 static volatile int exit_report_started;
 
+/* Runs once when Wine's last program has ended: from on_wine_exit, or as an
+ * exit handler when ntdll has no exit sink or something else calls exit().
+ * A generic title returns to its catalog; a per-game title records the
+ * observation and returns to Home. */
 static void on_exit_report(void)
 {
     if (__atomic_exchange_n(&exit_report_started, 1, __ATOMIC_ACQ_REL)) return;
@@ -1589,10 +1590,12 @@ static void on_exit_report(void)
     if (per_game_mode) return_to_home();
 }
 
-/* Direct exit hook registered with ntdll (patch 1083) so the title ends via
- * sceSystemServiceLoadExec without running libc exit()/atexit() teardown
- * while background threads are still live (avoids FW 14.00
- * std::__sce_v2::system_error). Falls back to _exit() if LoadExec fails. */
+/* Wine's exit sink (patch 1083): the title ends here, without libc exit().
+ * exit() would first run the destructors of modules loaded after the title
+ * (libvulkan.prx, system libraries) under their running threads, which on
+ * firmware 14.00 ends in an uncaught std::__sce_v2::system_error. ntdll calls
+ * it on one thread only and holds any other that exits meanwhile. The console
+ * ends the process on a handover; _exit() is for one it refused. */
 static void on_wine_exit(int status)
 {
     PS5LOG_LOG("PW_WINE64 exit status=%d direct=1", status);
