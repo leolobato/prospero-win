@@ -51,6 +51,8 @@ int main(void)
     assert( ps5_qpc_anchor( &anchor ) == STATUS_SUCCESS );
     interrupted = 1;
     const NTSTATUS once = ps5_qpc_anchor( &anchor );
+    /* the counter is from the same try as the two readings, not from before the interrupt */
+    assert( once || anchor.tsc / 160 == anchor.counter );
     interrupted = 1000000;
     readings = 0;
     assert( ps5_qpc_anchor( &anchor ) == STATUS_RETRY && readings <= 1000 );
