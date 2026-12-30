@@ -939,3 +939,6 @@ wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers
 wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch
 wine/patches/1078-ntdll-refuse-process-ids-the-server-never-handed-out.patch
 wine/patches/1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch
+wine/ps5/pw_dnsapi_libc.c
+wine/ps5/pw_dnsapi_resolver.h
+tests/test_pw_dnsapi_libc.c
