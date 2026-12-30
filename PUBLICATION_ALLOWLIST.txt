@@ -361,6 +361,11 @@ tests/test_wine_resampler_time_base.py
 tests/test_wine_credentials_without_mount_manager.py
 tests/test_wine_unused_process_ids.py
 tests/test_wine_qpc_anchor_retry.py
+tests/test_wine_dc_sysmem.py
+tests/test_wine_shown_window_activation.py
+tests/test_wine_missing_program.py
+tests/test_wine_crash_reporters.py
+tests/test_wine_link_types.py
 tests/test_wine_media_source_stop.py
 tests/test_wine_hosted_driver_tls.py
 wine/ps5/pw_wine_cwd.c
@@ -912,6 +917,8 @@ wine/patches/1050-ntdll-ps5-dispatch-raw-syscalls-via-sud.patch
 wine/patches/1051-wintrust-trust-code-signing-roots-left-out-of-tls-bundles.patch
 wine/patches/1052-d3dx11-implement-d3dx11createshaderresourceviewfrommemory.patch
 wine/patches/1053-ntdll-ps5-dispatch-raw-syscalls-only-when-asked.patch
+wine/patches/1055-nsiproxy-report-the-link-type-and-medium-of-bsd-interfaces.patch
+wine/patches/1056-ntdll-ps5-fail-to-start-a-program-that-is-not-there.patch
 wine/patches/1057-win32u-ps5-show-a-dialog-box-over-a-presenting-swapchain.patch
 tests/test_wine_beyond_host_reserve.py
 tests/wine_beyond_host_reserve.c
@@ -923,6 +930,7 @@ tests/wine_console_title.c
 tests/test_pw_usb_hid.c
 wine/ps5/input/pw_usb_hid.c
 wine/ps5/input/pw_usb_hid.h
+wine/patches/1060-ntdll-ps5-leave-crash-reporters-out-of-the-exec-chain.patch
 wine/patches/1061-winebus-ps5-forward-a-selected-usb-joystick.patch
 wine/patches/1062-winebus-poll-usb-without-blocking-pads.patch
 wine/patches/1063-winebus-forward-multiple-usb-controllers.patch
@@ -932,6 +940,8 @@ wine/patches/1066-ntdll-ps5-give-hosted-driver-threads-a-tls-block.patch
 wine/patches/1067-resampledmo-dont-use-avrational-as-time-base.patch
 wine/patches/1068-winegstreamer-let-a-media-source-stop-wake-waiting-sample-requests.patch
 wine/patches/1069-server-ps5-park-read-only-data-section-descriptors.patch
+wine/patches/1070-win32u-ps5-activate-a-window-shown-while-none-has-the-foreground.patch
+wine/patches/1071-wined3d-keep-the-system-memory-of-a-texture-with-a-dc.patch
 wine/patches/1072-ntdll-read-in-a-read-only-view-whose-descriptor-is-not-kept.patch
 wine/patches/1073-ntdll-ps5-fill-read-only-file-views-on-demand.patch
 wine/patches/1074-winebus-ps5-log-why-a-usb-controller-is-skipped.patch
