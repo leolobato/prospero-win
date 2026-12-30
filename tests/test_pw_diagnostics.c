@@ -239,7 +239,7 @@ int main(void)
     snprintf(path, sizeof(path), "%s/logs/session-0.previous.log", root); assert(access(path, F_OK) != 0);
     {
         /* A library folder the writer makes is open too. */
-        char fresh[600];
+        char fresh[128];
         snprintf(fresh, sizeof(fresh), "%s/fresh", root);
         assert(pw_diagnostics_open(fresh, "build", "game", 0) == 0);
         pw_diagnostics_close("fresh");
@@ -250,7 +250,7 @@ int main(void)
     }
     {
         /* Reports never go through a link: a linked logs folder is refused, and the file it points at is untouched. */
-        char linked[600], target[600], aside[600];
+        char linked[128], target[128], aside[256];
         snprintf(linked, sizeof(linked), "%s/linked", root); assert(mkdir(linked, 0700) == 0);
         snprintf(target, sizeof(target), "%s/elsewhere", root); assert(mkdir(target, 0700) == 0);
         snprintf(path, sizeof(path), "%s/logs", linked); assert(symlink(target, path) == 0);
