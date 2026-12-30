@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: theghostonline <theghostonline@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:00:00 +0000
+Subject: [PATCH] ntdll: Look at a shared event for a moment before sleeping.
+
+Patches 0885 to 0888 answer a wait on a signalled event or semaphore with
+one CAS. A wait that finds nothing goes to the server at once: it takes
+the server's lock, hands the word to the server, writes and reads pipes,
+and whoever signals does the same. An engine's job threads wait a few
+microseconds at a time: RE Engine has eight workers with an event each and
+signals all eight for every batch of work. Sampled on a console (RESIDENT
+EVIL 7 in VR, firmware 14.23), its main thread was in NtSetEvent and the
+server for about 40% of a 38 ms frame, and in the game's own code for 3%.
+
+NtWaitForSingleObject now looks at the word for up to 50 us before it
+sleeps, so a signal in that time is one CAS on both sides. How long a
+thread looks follows how long its waits take, sleep included, down to a
+sixteenth for one that waits for long. Polls, alertable waits, waits until
+an absolute time, waits on several objects and a word the server holds are
+as before. WINE_PS5_SYNC_SPIN or the prefix's pw_sync_spin file sets the
+microseconds, 0 turns it off.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 15c3495..36cd36f 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -333,6 +333,9 @@ static unsigned long long nonmutex_hints[64];
+ static const struct pw_mutex_backend *shared_mutex_backend;
+ #include "wine/ps5_sync_backend.h"
+ static const struct pw_sync_backend *shared_sync_backend;
++#include "wine/ps5_sync_spin.h"
++/* How long a wait looks at a shared word before it sleeps (ps5_sync_spin.h), in TSC ticks; 0: not at all. */
++static unsigned int shared_sync_spin;
+ 
+ /* At most 63 skips after the last observation, then probe again. This also
+  * bounds lost optimization after concurrent close/reuse races. One failed
+@@ -394,6 +397,32 @@ static int server_shared_sync_enabled(void)
+     return enabled;
+ }
+ 
++/* Microseconds, from WINE_PS5_SYNC_SPIN or the prefix's pw_sync_spin file; anything else, or nothing, is the default. */
++static void server_init_shared_sync_spin(void)
++{
++    unsigned int us = PW_SYNC_SPIN_DEFAULT_US, value;
++    const char *env = getenv( "WINE_PS5_SYNC_SPIN" );
++    char *path, tail;
++    FILE *file;
++
++    if (env)
++    {
++        if (sscanf( env, "%4u%c", &value, &tail ) == 1) us = value;
++    }
++    else if (config_dir && asprintf( &path, "%s/pw_sync_spin", config_dir ) != -1)
++    {
++        if ((file = fopen( path, "r" )))
++        {
++            if (fscanf( file, "%4u", &value ) == 1) us = value;
++            fclose( file );
++        }
++        free( path );
++    }
++    if (us > PW_SYNC_SPIN_MAX_US) us = PW_SYNC_SPIN_MAX_US;
++    __atomic_store_n( &shared_sync_spin, us * PW_SYNC_SPIN_TICKS_PER_US, __ATOMIC_RELAXED );
++    fprintf( stderr, "wine-ps5: a wait looks at its event for up to %u us before it sleeps\n", us );
++}
++
+ 
+ /* the TEB this thread gave the server in init_thread or init_process_done */
+ static inline client_ptr_t inprocess_teb(void)
+@@ -573,9 +602,19 @@ static unsigned int server_try_shared_sync_inprocess(HANDLE handle, unsigned int
+     word = pw_sync_slot_word(value);
+     if (operation == PW_SYNC_WAIT)
+     {
++        timeout_t when = timeout ? *(const volatile timeout_t *)&timeout->QuadPart : TIMEOUT_INFINITE;
+         if (!(value & PW_SYNC_SLOT_SYNCHRONIZE)) return STATUS_NOT_IMPLEMENTED;
+-        if (timeout) { volatile timeout_t when = timeout->QuadPart; (void)when; }
+-        if (!pw_sync_word_try_wait(word)) return STATUS_NOT_IMPLEMENTED;
++        if (!pw_sync_word_try_wait(word))
++        {
++            /* A poll doesn't look twice, and one with an absolute time asks the server what time it is. */
++            unsigned int max = __atomic_load_n(&shared_sync_spin, __ATOMIC_RELAXED);
++            if (!max || when >= 0 && when != TIMEOUT_INFINITE) return STATUS_NOT_IMPLEMENTED;
++            data->ps5_sync_wait = PW_SYNC_SPIN_CLOCK();
++            if (!pw_sync_word_spin_wait(word, &data->ps5_sync_spin, max, when == TIMEOUT_INFINITE ? 0 :
++                                        (uint64_t)-when * PW_SYNC_SPIN_TICKS_PER_US / 10, data->ps5_sync_wait))
++                return STATUS_NOT_IMPLEMENTED; /* and server_shared_sync_slept says how long it was */
++            data->ps5_sync_wait = 0;
++        }
+     }
+     else
+     {
+@@ -609,6 +648,17 @@ unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsig
+ #endif
+ }
+ 
++/* After the ordinary wait that follows a look in vain: how long this thread's waits take. */
++void server_shared_sync_slept(void)
++{
++#ifdef WINE_INPROCESS_SERVER
++    struct thread_data *data = get_thread_data();
++    if (!data->ps5_sync_wait) return;
++    pw_sync_spin_slept(&data->ps5_sync_spin, __atomic_load_n(&shared_sync_spin, __ATOMIC_RELAXED), data->ps5_sync_wait);
++    data->ps5_sync_wait = 0;
++#endif
++}
++
+ /* Caller already holds fd_cache_mutex, beside close_inproc_sync. */
+ void server_clear_shared_mutex_slot( HANDLE handle )
+ {
+@@ -2088,6 +2138,7 @@ static int connect_inprocess_server(void)
+         if (query && pw_sync_backend_valid(api = query(PW_SYNC_BACKEND_VERSION)))
+             shared_sync_backend = api;
+     }
++    if (shared_sync_backend) server_init_shared_sync_spin();
+     fprintf(stderr, "wine-ps5: shared event/semaphore backend: %s\n", shared_sync_backend ? "on" : "off");
+     fprintf( stderr, "wine-ps5: shared mutex backend: %s\n", shared_mutex_backend ? "on" : "off" );
+     fprintf( stderr, "wine-ps5: server requests on client threads: %s\n", call_server_direct ? "on" : "off" );
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 43ec511..b258e91 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2411,6 +2411,7 @@ NTSTATUS WINAPI NtWaitForSingleObject( HANDLE handle, BOOLEAN alertable, const L
+     select_op.wait.op = SELECT_WAIT;
+     select_op.wait.handles[0] = wine_server_obj_handle( handle );
+     ret = server_wait( &select_op, offsetof( union select_op, wait.handles[1] ), flags, timeout );
++    if (!alertable) server_shared_sync_slept();
+     TRACE( "-> %#x\n", ret );
+     return ret;
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index cdd82e2..fc9c634 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -125,6 +125,8 @@ struct thread_data
+     unsigned int ps5_mutex_token; /* occupies the padding before ps5_sleep_asked on x86_64 */
+ #endif
+     LONGLONG     ps5_sleep_asked;   /* microseconds of sleep asked since then */
++    ULONGLONG    ps5_sync_wait;     /* TSC when a wait that found nothing began, 0: none (ps5_sync_spin.h) */
++    unsigned int ps5_sync_spin;     /* ticks this thread looks at a shared word before it sleeps (ps5_sync_spin.h) */
+     void        *subpage_step[4];   /* host pages to close again after a single step (virtual_handle_fault) */
+ #ifdef __PROSPERO__
+     ULONG64      hw_exec_step;      /* emulated execute breakpoint address being stepped over */
+@@ -262,6 +264,7 @@ extern unsigned int server_try_fast_mutex( HANDLE handle, int release, const LAR
+                                            LONG *prev_count );
+ extern void server_clear_fast_mutex_hint( HANDLE handle );
+ extern void server_clear_shared_mutex_slot( HANDLE handle );
++extern void server_shared_sync_slept(void);
+ extern unsigned int server_try_shared_sync(HANDLE handle, unsigned int operation, unsigned int count,
+                                             const LARGE_INTEGER *timeout, unsigned int *previous);
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 9e923b8..78f64d4 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1143,6 +1143,7 @@ SOURCES = \
+ 	wine/ps5_mutex_backend.h \
+ 	wine/ps5_mutex_word.h \
+ 	wine/ps5_sync_backend.h \
++	wine/ps5_sync_spin.h \
+ 	wine/ps5_sync_word.h \
+ 	wine/rbtree.h \
+ 	wine/schrpc.idl \
+diff --git a/include/wine/ps5_sync_spin.h b/include/wine/ps5_sync_spin.h
+new file mode 100644
+index 0000000..c9210eb
+--- /dev/null
++++ b/include/wine/ps5_sync_spin.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* A wait on a shared event or semaphore looks at its word for a moment before it sleeps.
++ *
++ * A thread that sleeps does so in the server: it registers there, which hands the word to the server, and reads its wake
++ * pipe; whoever signals takes the server's lock and writes to that pipe. An engine's job threads wait for a few
++ * microseconds at a time, hundreds of times a frame (RE Engine: about 1,700 sleeps a frame over ten threads), so most
++ * of their work was going to sleep and waking up. A signal that comes while the waiter still looks is one CAS on
++ * either side.
++ *
++ * How long a thread looks follows how long its waits really take, sleep included: one that was over within twice the
++ * maximum would have been caught by looking (going to sleep and waking up is part of that time), so the thread looks for
++ * the whole maximum the next time; a longer one halves it, down to a sixteenth, so a thread that waits for long costs
++ * next to nothing. A word that is the server's (another thread sleeps on it, a pulse, a close) ends the look at once. */
++#ifndef WINE_PS5_SYNC_SPIN_H
++#define WINE_PS5_SYNC_SPIN_H
++#include "ps5_sync_word.h"
++
++#ifndef PW_SYNC_SPIN_CLOCK
++/* The console's TSC runs at 1.596 GHz on every CPU; the exact rate doesn't matter here. */
++#define PW_SYNC_SPIN_TICKS_PER_US 1600u
++static inline uint64_t pw_sync_spin_clock(void) { return __builtin_ia32_rdtsc(); }
++#define PW_SYNC_SPIN_CLOCK() pw_sync_spin_clock()
++#define PW_SYNC_SPIN_PAUSE() __builtin_ia32_pause()
++#endif
++#define PW_SYNC_SPIN_MAX_US 1000u
++#define PW_SYNC_SPIN_DEFAULT_US 50u
++
++/* 1: the wait is satisfied, as pw_sync_word_try_wait says it. 0: sleep. budget is the thread's own, 0 at first; max and
++ * limit (the caller's timeout, 0 without one) are in ticks; start is the wait's own beginning. */
++static inline int pw_sync_word_spin_wait(struct pw_sync_word *cell, uint32_t *budget, uint32_t max, uint64_t limit,
++                                         uint64_t start)
++{
++    uint64_t ticks = *budget && *budget < max ? *budget : max;
++
++    if (limit && limit < ticks) ticks = limit;
++    if (!max) return 0;
++    do
++    {
++        uint64_t word = pw_sync_word_load(cell);
++        if (word & PW_SYNC_WORD_SLOW) return 0;
++        if (word && pw_sync_word_try_wait(cell))
++        {
++            *budget = max;
++            return 1;
++        }
++        PW_SYNC_SPIN_PAUSE();
++    }
++    while (PW_SYNC_SPIN_CLOCK() - start < ticks);
++    return 0;
++}
++
++/* The thread slept after all, and this is when its wait was over. */
++static inline void pw_sync_spin_slept(uint32_t *budget, uint32_t max, uint64_t start)
++{
++    const uint32_t least = max / 16 ? max / 16 : 1, last = *budget && *budget < max ? *budget : max;
++    *budget = PW_SYNC_SPIN_CLOCK() - start <= (uint64_t)max * 2 ? max : last / 2 > least ? last / 2 : least;
++}
++#endif

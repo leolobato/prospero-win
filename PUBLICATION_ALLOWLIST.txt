@@ -425,11 +425,14 @@ tests/test_wine_image_view_fds.py
 docs/IMAGE_VIEW_FD_LIFETIME.md
 wine/patches/0885-server-ps5-shared-sync-word.patch
 tests/fixtures/wine_shared_sync_word.c
+tests/fixtures/wine_shared_sync_spin.c
+tests/fixtures/wine_shared_sync_sleep.c
 tests/test_wine_shared_sync_word.py
 wine/patches/0886-server-ps5-shared-sync-lifetime.patch
 tests/fixtures/wine_shared_sync_server.c
 tests/test_wine_shared_sync_server.py
 tests/test_wine_shared_sync_client.py
+tests/test_wine_shared_sync_waits.py
 tests/fixtures/wine_shared_sync_client.c
 wine/patches/0887-ntdll-ps5-shared-sync-client.patch
 tests/fixtures/wine_sync_ordinary.c
@@ -939,3 +942,5 @@ wine/patches/1076-winebus-ps5-show-usb-xbox-360-controllers-as-title-controllers
 wine/patches/1077-xinput-report-an-attached-usb-controllers-subtype-on-ps5.patch
 wine/patches/1078-ntdll-refuse-process-ids-the-server-never-handed-out.patch
 wine/patches/1079-win32u-ps5-restore-a-minimized-window-when-no-other-is-left.patch
+wine/patches/1081-ntdll-ps5-look-at-a-shared-event-before-sleeping.patch
+wine/patches/1082-ntdll-server-ps5-sleep-on-a-shared-events-own-cell.patch
