@@ -17,9 +17,14 @@
  *     s32 key count; u32 locks; u32 modifiers (the USB boot report's bits);
  *     u16 USB HID usages[16]; 32 reserved bytes
  *
- * The first states and records that carry data are logged in hex, so a
- * layout the firmware does not share shows at once; so is each mouse button
- * bit the first time it is seen.
+ * A user has two keyboard ports: sceKeyboardOpen takes index 0 and 1 and
+ * refuses 2 and 3 with 0x809b0003 (measured). There is no merged handle as
+ * for the mouse. A gaming mouse or a combo receiver can take a port with a
+ * keyboard interface that never sends a key, so both are read as one.
+ *
+ * The first mouse records that carry data are logged in hex, so a layout the
+ * firmware does not share shows at once; so is each mouse button bit the
+ * first time it is seen. A keyboard's keys are never logged.
  */
 #include "../src/pw_hid.h"
 #include <stddef.h>
@@ -28,6 +33,7 @@
 enum {
     PW_HID_PS5_MOUSE_RECORD = 40, PW_HID_PS5_MOUSE_RECORDS = 64,
     PW_HID_PS5_KEYBOARD_STATE = 96, PW_HID_PS5_DUMPS = 3,
+    PW_HID_PS5_KEYBOARDS = 2, PW_HID_PS5_PORT_LINES = 16,
     PW_HID_PS5_EVENTS = 2 * (PW_HID_KEYS + 8) + PW_HID_MOUSE_BUTTON_COUNT,
 };
 
@@ -37,18 +43,29 @@ typedef struct PwHidPs5Ops {
     void (*log)(const char *line);
 } PwHidPs5Ops;
 
+/* One keyboard port. */
+typedef struct PwHidPs5Keyboard {
+    int32_t handle;                                           /* -1 when not open */
+    int failed;                                               /* the last open failed (logged) */
+    int connected, read_error;                                /* as last read (-1 not yet), for the log */
+    int typed;                                                /* its first key was logged */
+    unsigned lines;
+} PwHidPs5Keyboard;
+
 typedef struct PwHidPs5 {
     PwHidPs5Ops ops;
     int32_t user_id;
-    int32_t keyboard, mouse;                                  /* handles; -1 when absent */
-    int keyboard_failed, mouse_failed;                        /* the last open failed (logged) */
+    PwHidPs5Keyboard keyboards[PW_HID_PS5_KEYBOARDS];
+    int32_t mouse;                                            /* handle; -1 when absent */
+    int mouse_failed;                                         /* the last open failed (logged) */
+    int (*keyboard_open)(int32_t user, int32_t type, int32_t index, void *param);
     int (*keyboard_read_state)(int32_t handle, void *state);
     int (*mouse_read)(int32_t handle, void *records, int32_t count);
-    PwHidKeyboard keys;                                       /* the last keyboard state */
+    PwHidKeyboard keys;                                       /* the last state, every port */
     uint32_t buttons;                                         /* the last mouse buttons */
     uint32_t buttons_seen;                                    /* raw button bits logged */
     uint64_t mouse_time;                                      /* newest record seen */
-    unsigned keyboard_dumps, mouse_dumps;
+    unsigned mouse_dumps;
 } PwHidPs5;
 
 /* One poll: key and button changes, and the mouse's motion. */
@@ -58,14 +75,14 @@ typedef struct PwHidPs5Poll {
     PwHidEvent events[PW_HID_PS5_EVENTS];
 } PwHidPs5Poll;
 
-/* Opens whichever of the keyboard and mouse the system has for user_id;
- * logs each step. PW_OK when either opened. */
+/* Opens the keyboard ports and the mouse the system has for user_id;
+ * logs each step. PW_OK when any opened. */
 int pw_hid_ps5_open(PwHidPs5 *hid, const PwHidPs5Ops *ops, int32_t user_id);
-/* Opens again whichever of the two is not open, as when it was plugged in
+/* Opens again whichever of them is not open, as when it was plugged in
  * after the start; a repeated failure is not logged again. PW_OK when
- * either is open. */
+ * any is open. */
 int pw_hid_ps5_retry(PwHidPs5 *hid);
-/* Reads both devices once. */
+/* Reads every open device once. */
 void pw_hid_ps5_poll(PwHidPs5 *hid, PwHidPs5Poll *poll);
 
 /* The layouts, for tests: a keyboard state (0 when disconnected), and the

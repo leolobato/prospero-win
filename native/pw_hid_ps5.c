@@ -55,7 +55,7 @@ static void logf_(const PwHidPs5 *hid, const char *text)
 
 static void dump(const PwHidPs5 *hid, const char *what, const uint8_t *bytes, size_t length)
 {
-    char line[16 + 2 * PW_HID_PS5_KEYBOARD_STATE];
+    char line[32 + 2 * PW_HID_PS5_MOUSE_RECORD];
     size_t at = (size_t)snprintf(line, sizeof(line), "%s ", what);
 
     for (size_t i = 0; i < length && at + 3 < sizeof(line); i++)
@@ -63,30 +63,50 @@ static void dump(const PwHidPs5 *hid, const char *what, const uint8_t *bytes, si
     logf_(hid, line);
 }
 
-/* Opens the keyboard or the mouse when it is not open yet. A failure is
- * logged once, so a retry every few seconds stays quiet. */
-static void open_keyboard(PwHidPs5 *hid)
+static int keyboards_open(const PwHidPs5 *hid)
 {
-    int (*init)(void) = NULL;
-    int (*open)(int32_t, int32_t, int32_t, void *) = NULL;
-    uint8_t param[8] = { 0 };
-    char line[160];
-    int32_t module = hid->ops.load_module("libSceKeyboard");
-    int handle = -1, init_rc = -1;
+    int count = 0;
+    for (int port = 0; port < PW_HID_PS5_KEYBOARDS; port++) count += hid->keyboards[port].handle >= 0;
+    return count;
+}
 
-    if (module >= 0 && !hid->ops.resolve(module, "sceKeyboardInit", (void **)&init) &&
-        !hid->ops.resolve(module, "sceKeyboardOpen", (void **)&open) &&
-        !hid->ops.resolve(module, "sceKeyboardReadState", (void **)&hid->keyboard_read_state)) {
-        init_rc = init();
-        handle = open(hid->user_id, 0, 0, param);
+/* Opens the keyboard ports or the mouse when they are not open yet. A failure
+ * is logged once, so a retry every few seconds stays quiet. */
+static void open_keyboards(PwHidPs5 *hid)
+{
+    char line[160];
+    int32_t module = 0;
+    int init_rc = 0;
+
+    /* An open port shows that the library is ready: it is left alone then. */
+    if (!keyboards_open(hid)) {
+        int (*init)(void) = NULL;
+
+        init_rc = -1;
+        hid->keyboard_open = NULL;
+        module = hid->ops.load_module("libSceKeyboard");
+        if (module >= 0 && !hid->ops.resolve(module, "sceKeyboardInit", (void **)&init) &&
+            !hid->ops.resolve(module, "sceKeyboardReadState", (void **)&hid->keyboard_read_state) &&
+            !hid->ops.resolve(module, "sceKeyboardOpen", (void **)&hid->keyboard_open))
+            init_rc = init();
+        else
+            hid->keyboard_open = NULL;
     }
-    if (handle >= 0) hid->keyboard = handle;
-    if (handle >= 0 || !hid->keyboard_failed) {
-        snprintf(line, sizeof(line), "keyboard module=%#x init=%#x open=%#x user=%d", (unsigned)module,
-                 (unsigned)init_rc, (unsigned)handle, (int)hid->user_id);
-        logf_(hid, line);
+    for (int port = 0; port < PW_HID_PS5_KEYBOARDS; port++) {
+        PwHidPs5Keyboard *keyboard = &hid->keyboards[port];
+        uint8_t param[8] = { 0 };
+        int handle;
+
+        if (keyboard->handle >= 0) continue;
+        handle = hid->keyboard_open ? hid->keyboard_open(hid->user_id, 0, port, param) : -1;
+        if (handle >= 0) keyboard->handle = handle;
+        if (handle >= 0 || !keyboard->failed) {
+            snprintf(line, sizeof(line), "keyboard port=%d module=%#x init=%#x open=%#x user=%d", port,
+                     (unsigned)module, (unsigned)init_rc, (unsigned)handle, (int)hid->user_id);
+            logf_(hid, line);
+        }
+        keyboard->failed = handle < 0;
     }
-    hid->keyboard_failed = handle < 0;
 }
 
 /* Logs a raw button value that carries a bit not seen before: at most one
@@ -144,36 +164,74 @@ int pw_hid_ps5_open(PwHidPs5 *hid, const PwHidPs5Ops *ops, int32_t user_id)
     memset(hid, 0, sizeof(*hid));
     hid->ops = *ops;
     hid->user_id = user_id;
-    hid->keyboard = hid->mouse = -1;
+    for (int port = 0; port < PW_HID_PS5_KEYBOARDS; port++) hid->keyboards[port].handle = hid->keyboards[port].connected = -1;
+    hid->mouse = -1;
     return pw_hid_ps5_retry(hid);
 }
 
 int pw_hid_ps5_retry(PwHidPs5 *hid)
 {
     if (!hid || !hid->ops.load_module) return PW_ERR_PRECONDITION;
-    if (hid->keyboard < 0) open_keyboard(hid);
+    if (keyboards_open(hid) < PW_HID_PS5_KEYBOARDS) open_keyboards(hid);
     if (hid->mouse < 0) open_mouse(hid);
-    return hid->keyboard >= 0 || hid->mouse >= 0 ? PW_OK : PW_ERR_NOT_FOUND;
+    return keyboards_open(hid) || hid->mouse >= 0 ? PW_OK : PW_ERR_NOT_FOUND;
+}
+
+/* Adds one port's keys to those of the others; a key on both is one key. */
+static void add_keys(PwHidKeyboard *all, const PwHidKeyboard *port)
+{
+    size_t at = 0;
+
+    all->modifiers |= port->modifiers;
+    for (size_t i = 0; i < PW_HID_KEYS; i++) {
+        if (port->keys[i] <= 3 || memchr(all->keys, port->keys[i], sizeof(all->keys))) continue;
+        while (at < PW_HID_KEYS && all->keys[at]) at++;
+        if (at < PW_HID_KEYS) all->keys[at] = port->keys[i];
+    }
+}
+
+/* One port's keys, none when it is disconnected or can't be read. Logs that
+ * state at first and when it changes, a limited number of times, and the
+ * first key, not which one: it can belong to a password. */
+static void read_keyboard(PwHidPs5 *hid, int port, PwHidKeyboard *keys)
+{
+    PwHidPs5Keyboard *keyboard = &hid->keyboards[port];
+    uint8_t state[PW_HID_PS5_KEYBOARD_STATE] = { 0 };
+    int error = hid->keyboard_read_state(keyboard->handle, state), connected = 0;
+    char line[80];
+
+    memset(keys, 0, sizeof(*keys));
+    if (!error) connected = pw_hid_ps5_keyboard_state(state, keys);
+    if ((error != keyboard->read_error || connected != keyboard->connected) &&
+        keyboard->lines < PW_HID_PS5_PORT_LINES) {
+        snprintf(line, sizeof(line), "keyboard port=%d read=%#x connected=%d", port, (unsigned)error, connected);
+        logf_(hid, line);
+        keyboard->lines++;
+    }
+    keyboard->read_error = error;
+    keyboard->connected = connected;
+    if (!keyboard->typed && (keys->keys[0] || keys->modifiers)) {
+        snprintf(line, sizeof(line), "keyboard port=%d first key", port);
+        logf_(hid, line);
+        keyboard->typed = 1;
+    }
 }
 
 void pw_hid_ps5_poll(PwHidPs5 *hid, PwHidPs5Poll *poll)
 {
     memset(poll, 0, sizeof(*poll));
     if (!hid) return;
-    if (hid->keyboard >= 0) {
-        uint8_t state[PW_HID_PS5_KEYBOARD_STATE] = { 0 };
-        PwHidKeyboard now;
+    if (keyboards_open(hid)) {
+        PwHidKeyboard now = { 0 }, port_keys;
 
-        if (hid->keyboard_read_state(hid->keyboard, state) == 0) {
-            pw_hid_ps5_keyboard_state(state, &now);
-            if (hid->keyboard_dumps < PW_HID_PS5_DUMPS && (now.keys[0] || now.modifiers)) {
-                dump(hid, "keyboard state", state, sizeof(state));
-                hid->keyboard_dumps++;
-            }
-            poll->count += pw_hid_keyboard_events(&hid->keys, &now, poll->events + poll->count,
-                                                  PW_HID_PS5_EVENTS - poll->count);
-            hid->keys = now;
+        for (int port = 0; port < PW_HID_PS5_KEYBOARDS; port++) {
+            if (hid->keyboards[port].handle < 0) continue;
+            read_keyboard(hid, port, &port_keys);
+            add_keys(&now, &port_keys);
         }
+        poll->count += pw_hid_keyboard_events(&hid->keys, &now, poll->events + poll->count,
+                                              PW_HID_PS5_EVENTS - poll->count);
+        hid->keys = now;
     }
     if (hid->mouse >= 0) {
         uint8_t records[PW_HID_PS5_MOUSE_RECORDS * PW_HID_PS5_MOUSE_RECORD];

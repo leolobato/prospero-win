@@ -7,7 +7,9 @@ joystick together. An input preset controls how the DualSense behaves.
 
 Plug them into the PS5 and they work in every game, alongside the
 controller. You can plug them in after the game has started; the app looks
-for them every few seconds. The game receives left and right Ctrl, Shift,
+for them every few seconds. The PS5 gives an app two keyboards, and the game
+receives the keys of both: some mice and wireless receivers count as a
+keyboard too. The game receives left and right Ctrl, Shift,
 Alt and Windows keys separately, even when pressed alone. The mouse moves
 the same pointer the DualSense's stick does. Its left, right and middle
 buttons and the two side buttons (Windows X1 and X2) reach the game. The
