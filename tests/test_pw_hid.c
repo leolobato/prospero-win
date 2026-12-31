@@ -67,13 +67,20 @@ static void test_keyboard(void)
 
 static void test_mouse_buttons(void)
 {
-    PwHidEvent e[4];
+    PwHidEvent e[5];
 
     assert(pw_hid_mouse_button_events(0, PW_HID_MOUSE_LEFT, e, 4) == 1 && e[0].kind == PW_HID_EVENT_BUTTON &&
            e[0].code == 0 && e[0].down);
     assert(pw_hid_mouse_button_events(PW_HID_MOUSE_LEFT, PW_HID_MOUSE_RIGHT | PW_HID_MOUSE_MIDDLE, e, 4) == 3);
     assert(!e[0].down && e[0].code == 0 && e[1].down && e[1].code == 1 && e[2].down && e[2].code == 2);
     assert(pw_hid_mouse_button_events(7, 7, e, 4) == 0);
+    /* The side buttons, X1 (back) and X2 (forward), alone and with all others. */
+    assert(pw_hid_mouse_button_events(0, PW_HID_MOUSE_BACK, e, 5) == 1 && e[0].kind == PW_HID_EVENT_BUTTON &&
+           e[0].code == 3 && e[0].down);
+    assert(pw_hid_mouse_button_events(PW_HID_MOUSE_BACK, PW_HID_MOUSE_FORWARD, e, 5) == 2);
+    assert(e[0].code == 3 && !e[0].down && e[1].code == 4 && e[1].down);
+    assert(pw_hid_mouse_button_events(PW_HID_MOUSE_BUTTONS, 0, e, 5) == 5);
+    for (unsigned i = 0; i < 5; i++) assert(e[i].code == i && !e[i].down);
 }
 
 int main(void)

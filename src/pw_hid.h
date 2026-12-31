@@ -14,6 +14,8 @@
 enum {
     PW_HID_KEYS = 16,         /* keys the PS5's keyboard state carries */
     PW_HID_MOUSE_LEFT = 1u, PW_HID_MOUSE_RIGHT = 2u, PW_HID_MOUSE_MIDDLE = 4u,
+    PW_HID_MOUSE_BACK = 8u, PW_HID_MOUSE_FORWARD = 16u,       /* the side buttons */
+    PW_HID_MOUSE_BUTTONS = 31u, PW_HID_MOUSE_BUTTON_COUNT = 5,
 };
 
 /* A keyboard report: modifier bits (bit 0 left Ctrl, 1 left Shift, 2 left
@@ -27,7 +29,8 @@ typedef struct PwHidKeyboard {
 typedef struct PwHidEvent {
     uint8_t kind;             /* 1 key, 2 mouse button */
     uint8_t down;
-    uint16_t code;            /* key: Windows virtual key; button: 0 left, 1 right, 2 middle */
+    uint16_t code;            /* key: Windows virtual key; button: 0 left, 1 right,
+                               * 2 middle, 3 X1 (back), 4 X2 (forward) */
 } PwHidEvent;
 
 enum { PW_HID_EVENT_KEY = 1, PW_HID_EVENT_BUTTON = 2 };

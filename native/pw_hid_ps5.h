@@ -10,14 +10,16 @@
  * reimplementations agree on (shadPS4, GPCS4, fpPS4, OpenOrbis, and the PS5
  * ports that ran on hardware: ps5-payload-dev's SDL, PS5SX2):
  *
- *   mouse record, 40 bytes: u64 timestamp; u8 connected (+3); u32 buttons;
+ *   mouse record, 40 bytes: u64 timestamp; u8 connected (+3); u32 buttons
+ *     (1 left, 2 right, 4 middle, 8 back, 16 forward, high bit intercepted);
  *     s32 x, y (motion since the last record), wheel, tilt; u8 reserve[8]
  *   keyboard state, 96 bytes: u64 timestamp; 8 bytes; u8 connected (+3);
  *     s32 key count; u32 locks; u32 modifiers (the USB boot report's bits);
  *     u16 USB HID usages[16]; 32 reserved bytes
  *
  * The first states and records that carry data are logged in hex, so a
- * layout the firmware does not share shows at once.
+ * layout the firmware does not share shows at once; so is each mouse button
+ * bit the first time it is seen.
  */
 #include "../src/pw_hid.h"
 #include <stddef.h>
@@ -26,7 +28,7 @@
 enum {
     PW_HID_PS5_MOUSE_RECORD = 40, PW_HID_PS5_MOUSE_RECORDS = 64,
     PW_HID_PS5_KEYBOARD_STATE = 96, PW_HID_PS5_DUMPS = 3,
-    PW_HID_PS5_EVENTS = 2 * (PW_HID_KEYS + 8) + 3,
+    PW_HID_PS5_EVENTS = 2 * (PW_HID_KEYS + 8) + PW_HID_MOUSE_BUTTON_COUNT,
 };
 
 typedef struct PwHidPs5Ops {
@@ -44,6 +46,7 @@ typedef struct PwHidPs5 {
     int (*mouse_read)(int32_t handle, void *records, int32_t count);
     PwHidKeyboard keys;                                       /* the last keyboard state */
     uint32_t buttons;                                         /* the last mouse buttons */
+    uint32_t buttons_seen;                                    /* raw button bits logged */
     uint64_t mouse_time;                                      /* newest record seen */
     unsigned keyboard_dumps, mouse_dumps;
 } PwHidPs5;

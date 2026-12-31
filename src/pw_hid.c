@@ -93,11 +93,13 @@ size_t pw_hid_keyboard_events(const PwHidKeyboard *previous, const PwHidKeyboard
 size_t pw_hid_mouse_button_events(uint32_t previous, uint32_t current, PwHidEvent *out,
                                   size_t capacity)
 {
-    static const uint32_t masks[3] = { PW_HID_MOUSE_LEFT, PW_HID_MOUSE_RIGHT, PW_HID_MOUSE_MIDDLE };
+    static const uint32_t masks[PW_HID_MOUSE_BUTTON_COUNT] = {
+        PW_HID_MOUSE_LEFT, PW_HID_MOUSE_RIGHT, PW_HID_MOUSE_MIDDLE, PW_HID_MOUSE_BACK, PW_HID_MOUSE_FORWARD,
+    };
     size_t count = 0;
 
     if (!out) return 0;
-    for (uint16_t i = 0; i < 3; i++)
+    for (uint16_t i = 0; i < PW_HID_MOUSE_BUTTON_COUNT; i++)
         if ((previous ^ current) & masks[i])
             count = put(out, count, capacity, PW_HID_EVENT_BUTTON, (current & masks[i]) != 0, i);
     return count < capacity ? count : capacity;

@@ -41,7 +41,7 @@ int pw_hid_ps5_mouse_records(const uint8_t *records, int count, int32_t *dx, int
         *wheel += s32(r + 24);
         if (u64(r) >= *newest) {
             *newest = u64(r);
-            *buttons = u32(r + 12) & (PW_HID_MOUSE_LEFT | PW_HID_MOUSE_RIGHT | PW_HID_MOUSE_MIDDLE);
+            *buttons = u32(r + 12) & PW_HID_MOUSE_BUTTONS;
         }
         used++;
     }
@@ -87,6 +87,23 @@ static void open_keyboard(PwHidPs5 *hid)
         logf_(hid, line);
     }
     hid->keyboard_failed = handle < 0;
+}
+
+/* Logs a raw button value that carries a bit not seen before: at most one
+ * line a bit, so the log tells which bit the system gives each button. */
+static void log_new_buttons(PwHidPs5 *hid, const uint8_t *records, int count)
+{
+    for (int i = 0; i < count; i++) {
+        const uint8_t *r = records + (size_t)i * PW_HID_PS5_MOUSE_RECORD;
+        uint32_t raw = u32(r + 12);
+        char line[64];
+
+        if (!r[8] || !(raw & ~hid->buttons_seen)) continue;
+        snprintf(line, sizeof(line), "mouse buttons new=%#x raw=%#x", (unsigned)(raw & ~hid->buttons_seen),
+                 (unsigned)raw);
+        logf_(hid, line);
+        hid->buttons_seen |= raw;
+    }
 }
 
 static void open_mouse(PwHidPs5 *hid)
@@ -167,6 +184,7 @@ void pw_hid_ps5_poll(PwHidPs5 *hid, PwHidPs5Poll *poll)
             if (got > PW_HID_PS5_MOUSE_RECORDS) got = PW_HID_PS5_MOUSE_RECORDS;
             for (int i = 0; i < got && hid->mouse_dumps < PW_HID_PS5_DUMPS; i++, hid->mouse_dumps++)
                 dump(hid, "mouse record", records + (size_t)i * PW_HID_PS5_MOUSE_RECORD, PW_HID_PS5_MOUSE_RECORD);
+            log_new_buttons(hid, records, got);
             pw_hid_ps5_mouse_records(records, got, &poll->dx, &poll->dy, &poll->wheel, &buttons,
                                      &hid->mouse_time);
             poll->count += pw_hid_mouse_button_events(hid->buttons, buttons, poll->events + poll->count,

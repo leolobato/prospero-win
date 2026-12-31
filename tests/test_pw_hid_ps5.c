@@ -60,7 +60,8 @@ static int fake_resolve(int32_t module, const char *name, void **address)
         if (!strcmp(table[i].name, name)) { *address = table[i].address; return 0; }
     return -1;
 }
-static void fake_log(const char *line) { (void)line; lines++; }
+static char last_line[256];
+static void fake_log(const char *line) { snprintf(last_line, sizeof(last_line), "%s", line); lines++; }
 
 static const PwHidPs5Ops ops = { fake_load, fake_resolve, fake_log };
 
@@ -115,6 +116,11 @@ static void test_mouse_layout(void)
     mouse_records[2 * PW_HID_PS5_MOUSE_RECORD + 8] = 0;   /* disconnected */
     assert(pw_hid_ps5_mouse_records(mouse_records, 3, &dx, &dy, &wheel, &buttons, &newest) == 2);
     assert(dx == 8 && dy == 2 && wheel == 1 && buttons == PW_HID_MOUSE_LEFT && newest == 20);
+
+    /* The side buttons are kept with the others. */
+    mouse(0, 40, 0x80000018u, 0, 0, 0);
+    assert(pw_hid_ps5_mouse_records(mouse_records, 1, &dx, &dy, &wheel, &buttons, &newest) == 1);
+    assert(buttons == (PW_HID_MOUSE_BACK | PW_HID_MOUSE_FORWARD) && newest == 40);
 }
 
 static void test_open_and_poll(void)
@@ -165,19 +171,59 @@ static void test_open_and_poll(void)
     assert(poll.events[0].kind == PW_HID_EVENT_KEY && poll.events[0].code == 0xa2 && poll.events[0].down);
     assert(poll.events[1].code == 'W' && poll.events[1].down);
     assert(poll.events[2].kind == PW_HID_EVENT_BUTTON && poll.events[2].code == 0 && poll.events[2].down);
-    assert(lines == 2);                                   /* the first data is dumped */
+    assert(lines == 3);                                   /* the first data is dumped, the new button named */
 
     keyboard(0, NULL, 0);
     mouse(0, 2, 0, 0, 0, 0);
     pw_hid_ps5_poll(&hid, &poll);
     assert(poll.count == 3 && !poll.events[0].down && poll.events[0].code == 'W' &&
            poll.events[1].code == 0xa2 && !poll.events[2].down);
-    assert(lines == 3);                                   /* an empty keyboard is not dumped */
+    assert(lines == 4);                                   /* an empty keyboard is not dumped */
 
     /* No new records: nothing changes. */
     mouse_count = 0;
     pw_hid_ps5_poll(&hid, &poll);
     assert(poll.count == 0 && !poll.dx && !poll.dy);
+
+    /* The side buttons: 0x8 back, 0x10 forward. Each button's bit is logged
+     * the first time it is seen, after the record dumps ran out too. */
+    hid.mouse_dumps = PW_HID_PS5_DUMPS;
+    lines = 0;
+    mouse_count = 1;
+    mouse(0, 3, 0x8, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(poll.count == 1 && poll.events[0].kind == PW_HID_EVENT_BUTTON && poll.events[0].code == 3 &&
+           poll.events[0].down && lines == 1);
+    assert(!strcmp(last_line, "mouse buttons new=0x8 raw=0x8"));
+    mouse(0, 4, 0x10, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(poll.count == 2 && poll.events[0].code == 3 && !poll.events[0].down &&
+           poll.events[1].code == 4 && poll.events[1].down && lines == 2);
+    mouse(0, 5, 0, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(poll.count == 1 && poll.events[0].code == 4 && !poll.events[0].down && lines == 2);
+    mouse(0, 6, 0x8, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(poll.count == 1 && poll.events[0].code == 3 && poll.events[0].down && lines == 2);
+    /* A bit no button is known for is logged, and is not a button. */
+    mouse(0, 6, 0x28, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(!poll.count && lines == 3 && !strcmp(last_line, "mouse buttons new=0x20 raw=0x28"));
+
+    /* Every key, modifier and button changing in one read fits the poll. */
+    uint16_t first[PW_HID_KEYS], second[PW_HID_KEYS];
+    for (unsigned i = 0; i < PW_HID_KEYS; i++) {
+        first[i] = (uint16_t)(0x04 + i);
+        second[i] = (uint16_t)(0x14 + i);
+    }
+    keyboard(0x0f, first, PW_HID_KEYS);
+    mouse(0, 7, 0, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    keyboard(0xf0, second, PW_HID_KEYS);
+    mouse(0, 8, 0x1f, 0, 0, 0);
+    pw_hid_ps5_poll(&hid, &poll);
+    assert(poll.count == 2 * PW_HID_KEYS + 8 + 5);
+    assert(poll.events[poll.count - 1].code == 4 && poll.events[poll.count - 1].down);
 }
 
 int main(void)

@@ -9,9 +9,11 @@ Plug them into the PS5 and they work in every game, alongside the
 controller. You can plug them in after the game has started; the app looks
 for them every few seconds. The game receives left and right Ctrl, Shift,
 Alt and Windows keys separately, even when pressed alone. The mouse moves
-the same pointer the DualSense's stick does. The vertical mouse wheel is
-forwarded as Windows wheel input (one detent is 120 units). Horizontal scrolling and Logitech-specific gestures are not
-yet supported.
+the same pointer the DualSense's stick does. Its left, right and middle
+buttons and the two side buttons (Windows X1 and X2) reach the game. The
+vertical mouse wheel is forwarded as Windows wheel input (one detent is 120
+units). Horizontal scrolling and Logitech-specific gestures are not yet
+supported.
 
 ## USB controllers (experimental)
 
