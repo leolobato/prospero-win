@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 1 Jan 2027 02:00:00 +0100
+Subject: [PATCH] faudio: Keep a track's wave properties after its wave ends.
+
+FACTCue_GetProperties() asserted that every track of a playing sound has
+an active wave (upstream FAudio bf75827, September 2025, removed the check
+for it). FACT_INTERNAL_UpdateSound() destroys a track's wave as soon as it
+ends, while the sound goes on until every track has ended, and for at
+least one more update after that. With assertions compiled out, as in
+Wine, the wave's properties were then read from uninitialised stack: a
+stale sample rate of zero ended the process with a division by zero, and
+anything else returned wrong properties.
+
+Native XACT keeps returning the properties of the wave that ended. Save
+them in the track before the wave is destroyed.
+
+A track without a wave event had uninitialised event pointers, which
+FACTCue_GetProperties() and FACTAudioEngine_DoWork() followed. Clear them,
+and skip such a track.
+---
+diff --git a/dlls/xactengine3_7/tests/xact3.c b/dlls/xactengine3_7/tests/xact3.c
+index 193067917f..deea529b8b 100644
+--- a/dlls/xactengine3_7/tests/xact3.c
++++ b/dlls/xactengine3_7/tests/xact3.c
+@@ -1312,6 +1312,160 @@ if (!winetest_platform_is_wine)
+     todo_wine ok(!refcount, "Got outstanding refcount %ld.\n", refcount);
+ }
+ 
++/* Fill the stack below the caller, so that a callee which reads a variable it
++ * never wrote reads zeroes. */
++static void DECLSPEC_NOINLINE clear_stack(void)
++{
++    volatile char buffer[2048];
++    unsigned int i;
++
++    for (i = 0; i < sizeof(buffer); ++i)
++        buffer[i] = 0;
++}
++
++/* The tracks of a sound can end at different times. The properties of a track
++ * whose wave has ended are still those of its wave. */
++static void test_ended_track_properties(void)
++{
++    XACT_RUNTIME_PARAMETERS params = {.lookAheadTime = XACT_ENGINE_LOOKAHEAD_DEFAULT};
++    XACT_TRACK_PROPERTIES expect[2], *tracks;
++    XACT_CUE_INSTANCE_PROPERTIES *props;
++    unsigned int i, polls = 0, bad = 0;
++    IXACT3SoundBank *soundbank;
++    unsigned char *soundbank_data_copy;
++    IXACT3WaveBank *wavebank;
++    IXACT3Engine *engine;
++    DWORD state, start;
++    ULONG refcount;
++    IXACT3Cue *cue, *cues[8];
++    HRESULT hr;
++    HRSRC res;
++
++    hr = CoCreateInstance(&CLSID_XACTEngine, NULL, CLSCTX_INPROC_SERVER, &IID_IXACT3Engine, (void **)&engine);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    params.pGlobalSettingsBuffer = (void *)global_settings_data;
++    params.globalSettingsBufferSize = sizeof(global_settings_data);
++    hr = IXACT3Engine_Initialize(engine, &params);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    res = FindResourceW(NULL, L"test.xwb", (const WCHAR *)RT_RCDATA);
++    ok(!!res, "Got error %lu.\n", GetLastError());
++    hr = IXACT3Engine_CreateInMemoryWaveBank(engine,
++            LockResource(LoadResource(GetModuleHandleA(NULL), res)),
++            SizeofResource(GetModuleHandleA(NULL), res), 0, 0, &wavebank);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    soundbank_data_copy = malloc(sizeof(soundbank_data));
++    memcpy(soundbank_data_copy, soundbank_data, sizeof(soundbank_data));
++    /* Let the second track play the first wave rather than the WMA one, so that
++     * it ends first and needs no decoder. */
++    ok(soundbank_data_copy[0x10f] == 2, "Got wave index %u.\n", soundbank_data_copy[0x10f]);
++    soundbank_data_copy[0x10f] = 0;
++    /* Native verifies the checksum. */
++    soundbank_data_copy[8] = 0xb2;
++    soundbank_data_copy[9] = 0x63;
++    hr = IXACT3Engine_CreateSoundBank(engine, soundbank_data_copy, sizeof(soundbank_data), 0, 0, &soundbank);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    /* One of the two variations of this cue has two tracks. Cues with the other
++     * one are left to the sound bank to destroy. */
++    for (i = 0; i < 100; ++i)
++    {
++        hr = IXACT3SoundBank_Prepare(soundbank, 1, 0, 0, &cue);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        hr = IXACT3Cue_GetProperties(cue, &props);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        tracks = props->activeVariationProperties.soundProperties.arrTrackProperties;
++        if (props->activeVariationProperties.soundProperties.numTracks == 2)
++            break;
++        CoTaskMemFree(props);
++    }
++    ok(i < 100, "Did not get the variation with two tracks.\n");
++    if (i == 100)
++        return;
++    memcpy(expect, tracks, sizeof(expect));
++    CoTaskMemFree(props);
++
++    hr = IXACT3Cue_Play(cue);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    start = GetTickCount();
++    do
++    {
++        IXACT3Engine_DoWork(engine);
++
++        clear_stack();
++        hr = IXACT3Cue_GetProperties(cue, &props);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++        if (props->activeVariationProperties.soundProperties.numTracks == 2)
++        {
++            ++polls;
++            tracks = props->activeVariationProperties.soundProperties.arrTrackProperties;
++            for (i = 0; i < 2; ++i)
++            {
++                /* The first track picks a new variation when it loops. */
++                if ((tracks[i].duration != expect[i].duration
++                        && (i || (tracks[i].duration != 300 * 3 && tracks[i].duration != 400 * 3)))
++                        || tracks[i].numVariations != expect[i].numVariations
++                        || tracks[i].numChannels != expect[i].numChannels
++                        || tracks[i].loopCount != expect[i].loopCount)
++                {
++                    if (!bad++)
++                        trace("Track %u after %lu ms: duration %lu, %u variations, %u channels, loop count %u.\n",
++                                i, GetTickCount() - start, tracks[i].duration, tracks[i].numVariations,
++                                tracks[i].numChannels, tracks[i].loopCount);
++                }
++            }
++        }
++        CoTaskMemFree(props);
++
++        hr = IXACT3Cue_GetState(cue, &state);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        Sleep(1);
++    } while (!(state & XACT_STATE_STOPPED) && GetTickCount() - start < 5000);
++
++    ok(state & XACT_STATE_STOPPED, "Got state %#lx.\n", state);
++    ok(polls, "The sound never had its two tracks.\n");
++    ok(!bad, "Got %u wrong track properties in %u calls.\n", bad, polls);
++
++    hr = IXACT3Cue_Destroy(cue);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    /* The same if the first query comes after the wave has ended. */
++    for (i = 0; i < ARRAY_SIZE(cues); ++i)
++    {
++        hr = IXACT3SoundBank_Prepare(soundbank, 1, 0, 0, &cues[i]);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        hr = IXACT3Cue_Play(cues[i]);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    }
++    Sleep(500);
++    for (i = 0; i < ARRAY_SIZE(cues); ++i)
++    {
++        clear_stack();
++        hr = IXACT3Cue_GetProperties(cues[i], &props);
++        ok(hr == S_OK, "Got hr %#lx.\n", hr);
++        tracks = props->activeVariationProperties.soundProperties.arrTrackProperties;
++        if (props->activeVariationProperties.soundProperties.numTracks == 2)
++        {
++            ok(tracks[1].duration == expect[1].duration, "Got duration %lu.\n", tracks[1].duration);
++            ok(tracks[1].numChannels == expect[1].numChannels, "Got %u channels.\n", tracks[1].numChannels);
++        }
++        CoTaskMemFree(props);
++    }
++
++    hr = IXACT3SoundBank_Destroy(soundbank);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    hr = IXACT3WaveBank_Destroy(wavebank);
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++    free(soundbank_data_copy);
++    IXACT3Engine_Shutdown(engine);
++    refcount = IXACT3Engine_Release(engine);
++    todo_wine ok(!refcount, "Got outstanding refcount %lu.\n", refcount);
++}
++
+ static void test_variables(void)
+ {
+     XACT_RUNTIME_PARAMETERS params = {.lookAheadTime = XACT_ENGINE_LOOKAHEAD_DEFAULT};
+@@ -1570,6 +1724,7 @@ START_TEST(xact3)
+     test_notifications();
+     test_renderer_details();
+     test_properties();
++    test_ended_track_properties();
+     test_variables();
+     test_matrices();
+     test_create_wavebank();
+diff --git a/libs/faudio/src/FACT.c b/libs/faudio/src/FACT.c
+index ae299fbe80..e662ed502b 100644
+--- a/libs/faudio/src/FACT.c
++++ b/libs/faudio/src/FACT.c
+@@ -556,7 +556,8 @@ uint32_t FACTAudioEngine_DoWork(FACTAudioEngine *pEngine)
+ 			if (cue->playingSound != NULL)
+ 			for (i = 0; i < cue->playingSound->sound->trackCount; i += 1)
+ 			{
+-				if (	cue->playingSound->tracks[i].upcomingWave.wave == NULL &&
++				if (	cue->playingSound->tracks[i].waveEvtInst != NULL &&
++					cue->playingSound->tracks[i].upcomingWave.wave == NULL &&
+ 					cue->playingSound->tracks[i].waveEvtInst->loopCount > 0	)
+ 				{
+ 					FACT_INTERNAL_GetNextWave(
+@@ -2683,7 +2684,6 @@ uint32_t FACTCue_GetProperties(
+ 	FACTCueInstanceProperties *cueProps;
+ 	FACTVariationProperties *varProps;
+ 	FACTSoundProperties *sndProps;
+-	FACTWaveInstanceProperties waveProps;
+ 	if (pCue == NULL)
+ 	{
+ 		return 1;
+@@ -2756,12 +2756,26 @@ uint32_t FACTCue_GetProperties(
+ 			FACTTrackProperties *track_props = &sndProps->arrTrackProperties[i];
+ 			FACTTrackInstance *track = &pCue->playingSound->tracks[i];
+ 
+-			FAudio_assert(track->activeWave.wave);
+-			FACTWave_GetProperties(track->activeWave.wave, &waveProps);
++			/* A track with no wave event has nothing to report. */
++			if (track->waveEvt == NULL)
++			{
++				continue;
++			}
+ 
+-			track_props->duration = (waveProps.properties.durationInSamples * 1000)
+-				/ waveProps.properties.format.nSamplesPerSec;
+-			track_props->numChannels = waveProps.properties.format.nChannels;
++			/* The wave may have ended before the sound did. Its
++			 * properties were kept in that case.
++			 */
++			if (track->activeWave.wave != NULL)
++			{
++				FACTWave_GetProperties(track->activeWave.wave, &track->waveProps);
++			}
++
++			if (track->waveProps.properties.format.nSamplesPerSec != 0)
++			{
++				track_props->duration = (track->waveProps.properties.durationInSamples * 1000)
++					/ track->waveProps.properties.format.nSamplesPerSec;
++			}
++			track_props->numChannels = track->waveProps.properties.format.nChannels;
+ 			if (track->waveEvt->wave.isComplex)
+ 			{
+ 				track_props->numVariations = track->waveEvt->wave.complex.wave_count;
+diff --git a/libs/faudio/src/FACT_internal.c b/libs/faudio/src/FACT_internal.c
+index 14ee96b219..e15ac3f1cc 100644
+--- a/libs/faudio/src/FACT_internal.c
++++ b/libs/faudio/src/FACT_internal.c
+@@ -718,6 +718,10 @@ void create_sound(FACTCue *cue)
+ 			track->upcomingWave.baseQFactor = FAUDIO_DEFAULT_FILTER_ONEOVERQ;
+ 			track->upcomingWave.baseFrequency = FAUDIO_DEFAULT_FILTER_FREQUENCY;
+ 
++			FAudio_zero(&track->waveProps, sizeof(track->waveProps));
++			track->waveEvt = NULL;
++			track->waveEvtInst = NULL;
++
+ 			track->events = cue->parentBank->parentEngine->pMalloc(
+ 				sizeof(FACTEventInstance) * newSound->sound->tracks[i].eventCount
+ 			);
+@@ -1534,6 +1538,13 @@ static bool FACT_INTERNAL_UpdateSound(FACTSoundInstance *sound, uint32_t timesta
+ 		);
+ 		if (waveState & FACT_STATE_STOPPED)
+ 		{
++			/* FACTCue_GetProperties() still reports this wave if
++			 * no other follows.
++			 */
++			FACTWave_GetProperties(
++				sound->tracks[i].activeWave.wave,
++				&sound->tracks[i].waveProps
++			);
+ 			FACTWave_Destroy(sound->tracks[i].activeWave.wave);
+ 			FAudio_memcpy(
+ 				&sound->tracks[i].activeWave,
+diff --git a/libs/faudio/src/FACT_internal.h b/libs/faudio/src/FACT_internal.h
+index 864d369ebc..450097083d 100644
+--- a/libs/faudio/src/FACT_internal.h
++++ b/libs/faudio/src/FACT_internal.h
+@@ -426,6 +426,13 @@ typedef struct FACTTrackInstance
+ 		float baseQFactor;
+ 		float baseFrequency;
+ 	} activeWave, upcomingWave;
++
++	/* Properties of the last active wave. The wave is destroyed when it ends,
++	 * but the sound may keep playing.
++	 */
++	FACTWaveInstanceProperties waveProps;
++
++	/* The wave event and its instance, or NULL if the track has none */
+ 	const FACTEvent *waveEvt;
+ 	FACTEventInstance *waveEvtInst;
+ } FACTTrackInstance;
