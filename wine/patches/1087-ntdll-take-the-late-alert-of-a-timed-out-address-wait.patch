@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 1 Jan 2027 13:00:00 +0100
+Subject: [PATCH] ntdll: Take the late alert of a timed out address wait.
+
+RtlWakeAddressSingle() and RtlWakeAddressAll() remove a waiting thread
+from the queue under the lock and alert it after they release it. A thread
+whose wait times out in between finds itself removed already, and returned
+STATUS_TIMEOUT with the alert still on its way. The alert then ended the
+thread's next wait, on whatever address, with STATUS_SUCCESS although
+nothing had woken it.
+
+With a timeout of zero this takes no unusual timing. A program that polls
+a condition variable while another thread wakes it gets a false wake
+every few hundred or thousand polls.
+
+Wait for the alert when the wait timed out but the thread was removed from
+the queue, and report the wake. The wait is bounded, because the other
+thread can be suspended or terminated before it sends the alert. If it is
+resumed later than that, its alert is still one too many.
+---
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index ca6dd4a..172fd1b 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -833,136 +833,151 @@ struct futex_queue
+ {
+     struct list queue;
+     LONG lock;
+ };
+ 
+ static struct futex_queue futex_queues[256];
+ 
+ static struct futex_queue *get_futex_queue( const void *addr )
+ {
+     ULONG_PTR val = (ULONG_PTR)addr;
+ 
+     return &futex_queues[(val >> 4) % ARRAY_SIZE(futex_queues)];
+ }
+ 
+ static void spin_lock( LONG *lock )
+ {
+     while (InterlockedCompareExchange( lock, -1, 0 ))
+         YieldProcessor();
+ }
+ 
+ static void spin_unlock( LONG *lock )
+ {
+     InterlockedExchange( lock, 0 );
+ }
+ 
+ static BOOL compare_addr( const void *addr, const void *cmp, SIZE_T size )
+ {
+     switch (size)
+     {
+         case 1:
+             return (*(const UCHAR *)addr == *(const UCHAR *)cmp);
+         case 2:
+             return (*(const USHORT *)addr == *(const USHORT *)cmp);
+         case 4:
+             return (*(const ULONG *)addr == *(const ULONG *)cmp);
+         case 8:
+             return (*(const ULONG64 *)addr == *(const ULONG64 *)cmp);
+     }
+ 
+     return FALSE;
+ }
+ 
+ /***********************************************************************
+  *           RtlWaitOnAddress   (NTDLL.@)
+  */
+ NTSTATUS WINAPI RtlWaitOnAddress( const void *addr, const void *cmp, SIZE_T size,
+                                   const LARGE_INTEGER *timeout )
+ {
+     struct futex_queue *queue = get_futex_queue( addr );
+     struct futex_entry entry;
++    BOOL woken = FALSE;
+     NTSTATUS ret;
+ 
+     TRACE("addr %p cmp %p size %#Ix timeout %s\n", addr, cmp, size, debugstr_timeout( timeout ));
+ 
+     if (size != 1 && size != 2 && size != 4 && size != 8)
+         return STATUS_INVALID_PARAMETER;
+ 
+     entry.addr = addr;
+     entry.tid = GetCurrentThreadId();
+ 
+     spin_lock( &queue->lock );
+ 
+     /* Do the comparison inside of the spinlock, to reduce spurious wakeups. */
+ 
+     if (!compare_addr( addr, cmp, size ))
+     {
+         spin_unlock( &queue->lock );
+         return STATUS_SUCCESS;
+     }
+ 
+     if (!queue->queue.next)
+         list_init( &queue->queue );
+     list_add_tail( &queue->queue, &entry.entry );
+ 
+     spin_unlock( &queue->lock );
+ 
+     ret = NtWaitForAlertByThreadId( NULL, timeout );
+ 
+     /* We may have already been removed by a call to RtlWakeAddressSingle() or RtlWakeAddressAll(). */
+     if (entry.addr)
+     {
+         spin_lock( &queue->lock );
+         if (entry.addr)
+             list_remove( &entry.entry );
++        else
++            woken = TRUE;
+         spin_unlock( &queue->lock );
+     }
++    else woken = TRUE;
++
++    /* A thread that removed us after the wait timed out still alerts us. Take that alert here: left pending, it
++     * would end this thread's next wait, which nothing has woken. The wait is bounded in case the other thread
++     * was suspended or terminated before it could send the alert. The wake was ours either way. */
++    if (ret == STATUS_TIMEOUT && woken)
++    {
++        static const LARGE_INTEGER alert_timeout = { .QuadPart = -10000000LL };
++
++        NtWaitForAlertByThreadId( NULL, &alert_timeout );
++        ret = STATUS_SUCCESS;
++    }
+ 
+     TRACE("returning %#lx\n", ret);
+ 
+     if (ret == STATUS_ALERTED) ret = STATUS_SUCCESS;
+     return ret;
+ }
+ 
+ /***********************************************************************
+  *           RtlWakeAddressAll    (NTDLL.@)
+  */
+ void WINAPI RtlWakeAddressAll( const void *addr )
+ {
+     struct futex_queue *queue = get_futex_queue( addr );
+     struct futex_entry *entry, *next;
+     unsigned int count = 0;
+     HANDLE tids[256];
+ 
+     TRACE("%p\n", addr);
+ 
+     if (!addr) return;
+ 
+     spin_lock( &queue->lock );
+ 
+     if (!queue->queue.next)
+         list_init(&queue->queue);
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( entry, next, &queue->queue, struct futex_entry, entry )
+     {
+         if (entry->addr == addr)
+         {
+             entry->addr = NULL;
+             list_remove( &entry->entry );
+             if (count == ARRAY_SIZE(tids))
+             {
+                 NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+                 count = 0;
+             }
+             tids[count++] = (HANDLE)(ULONG_PTR)entry->tid;
+         }
+     }
+ 
+     /* Try not to make a system call while holding a spinlock (even if that can be responsible for spurious wake
+      * up scenario). */
+     spin_unlock( &queue->lock );
+     if (count)
+         NtAlertMultipleThreadByThreadId( tids, count, NULL, NULL );
+ }
+ 
+ /***********************************************************************
+  *           RtlWakeAddressSingle (NTDLL.@)
+diff --git a/dlls/ntdll/tests/sync.c b/dlls/ntdll/tests/sync.c
+index dcbb8b1..9c40337 100644
+--- a/dlls/ntdll/tests/sync.c
++++ b/dlls/ntdll/tests/sync.c
+@@ -615,6 +615,72 @@ static void test_wait_on_address(void)
+     ok(address == 0, "got %s\n", wine_dbgstr_longlong(address));
+ }
+ 
++static LONG stale_wake_address;
++static BOOL stale_wake_stop;
++static HANDLE stale_wake_start, stale_wake_done;
++
++static DWORD CALLBACK stale_wake_thread( void *arg )
++{
++    unsigned int round = 0;
++
++    for (;;)
++    {
++        volatile unsigned int i;
++
++        WaitForSingleObject( stale_wake_start, INFINITE );
++        if (stale_wake_stop) return 0;
++        for (i = 0; i < (round * 37) % 3000; i++) ;
++        round++;
++        InterlockedExchange( &stale_wake_address, 1 );
++        pRtlWakeAddressAll( &stale_wake_address );
++        SetEvent( stale_wake_done );
++    }
++}
++
++/* A wake that reaches a wait as it times out must not end the thread's next wait. */
++static void test_wait_on_address_stale_wake(void)
++{
++    unsigned int rounds = 0, stale = 0;
++    LARGE_INTEGER timeout = {0};
++    LONG compare = 0;
++    NTSTATUS status;
++    HANDLE thread;
++    DWORD start;
++
++    if (!pRtlWaitOnAddress)
++    {
++        win_skip( "RtlWaitOnAddress not supported, skipping test\n" );
++        return;
++    }
++
++    stale_wake_start = CreateEventW( NULL, FALSE, FALSE, NULL );
++    stale_wake_done = CreateEventW( NULL, FALSE, FALSE, NULL );
++    thread = CreateThread( NULL, 0, stale_wake_thread, NULL, 0, NULL );
++    ok( !!thread, "got error %lu\n", GetLastError() );
++
++    for (start = GetTickCount(); GetTickCount() - start < 1000; rounds++)
++    {
++        InterlockedExchange( &stale_wake_address, 0 );
++        SetEvent( stale_wake_start );
++        do
++        {
++            status = pRtlWaitOnAddress( &stale_wake_address, &compare, sizeof(compare), &timeout );
++            /* The address changes before it is woken, so an unchanged one means nobody woke this wait. */
++            if (!status && !ReadNoFence( &stale_wake_address )) stale++;
++        } while (!ReadNoFence( &stale_wake_address ));
++        /* Keep this round's wake out of the next one. */
++        WaitForSingleObject( stale_wake_done, INFINITE );
++    }
++    ok( !stale, "%u of %u rounds had a wait that nobody woke\n", stale, rounds );
++
++    stale_wake_stop = TRUE;
++    SetEvent( stale_wake_start );
++    WaitForSingleObject( thread, INFINITE );
++    CloseHandle( thread );
++    CloseHandle( stale_wake_start );
++    CloseHandle( stale_wake_done );
++}
++
+ static HANDLE thread_ready, thread_done;
+ 
+ static DWORD WINAPI resource_shared_thread(void *arg)
+@@ -1474,6 +1540,7 @@ START_TEST(sync)
+     pRtlBarrier                     = (void *)GetProcAddress(module, "RtlBarrier");
+ 
+     test_wait_on_address();
++    test_wait_on_address_stale_wake();
+     test_event();
+     test_mutant();
+     test_semaphore();
