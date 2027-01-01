@@ -955,5 +955,7 @@ wine/patches/1083-ntdll-ps5-let-a-title-handle-process-exit.patch
 tests/test_wine_exit_sink.py
 wine/patches/1084-faudio-keep-a-tracks-wave-properties-after-its-wave-ends.patch
 tests/test_wine_xact_ended_track.py
+wine/patches/1086-faudio-run-a-source-without-sends-at-its-own-rate.patch
+tests/test_wine_source_output_rate.py
 wine/patches/1087-ntdll-take-the-late-alert-of-a-timed-out-address-wait.patch
 tests/test_wine_late_address_alert.py

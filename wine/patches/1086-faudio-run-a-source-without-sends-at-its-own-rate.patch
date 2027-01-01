@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Fri, 1 Jan 2027 13:00:00 +0100
+Subject: [PATCH] faudio: Run a source voice without sends at its own rate.
+
+A source voice created with an empty send list got the mastering voice's
+rate. With an effect attached its rate can't change afterwards, so
+sending it to a submix voice of its own rate failed with
+XAUDIO2_E_INVALID_CALL when the mastering voice ran at another one, and
+the voice was never heard. Metro 2033 creates its positional voices this
+way, with a volume meter on each: 44100 Hz sources and submixes, and a
+48000 Hz device.
+
+Native XAudio2 2.6, 2.7 and 2.9 run such a source at its own rate, and it
+keeps the rate it has when it loses its sends. 2.6 and 2.7 then refuse
+any other rate, the mastering voice's included. In 2.9 a voice with
+effects can change its rate later, which FAudio doesn't support, so 2.8
+and later are left as they were.
+
+Keep the rate in the voice. The mixer only calculated the resample step
+when the voice's frequency changed, so a voice which was playing when it
+was sent to a voice of another rate had the wrong pitch. Calculate it
+again when the output rate changes.
+
+Make room for the samples of each pass before decoding them. The number of
+output samples is rounded up, 220.5 to 221 for 22050 Hz, and a high
+frequency ratio multiplied the excess past the buffer. It happened with submix
+voices of such a rate before.
+---
+diff --git a/dlls/xaudio2_7/tests/xaudio2.c b/dlls/xaudio2_7/tests/xaudio2.c
+index 2c7a58cd7e..d8cdf137f9 100644
+--- a/dlls/xaudio2_7/tests/xaudio2.c
++++ b/dlls/xaudio2_7/tests/xaudio2.c
+@@ -1084,6 +1084,81 @@ static void test_submix(IXAudio2 *xa)
+     IXAudio2MasteringVoice_DestroyVoice(master);
+ }
+ 
++/* A source voice which is created without sends runs at its own rate, not at
++ * the mastering voice's, so its effects don't keep it from being sent to a
++ * submix voice of that rate afterwards. */
++static void test_source_without_sends(IXAudio2 *xa)
++{
++    XAUDIO2_SEND_DESCRIPTOR send_desc = {0};
++    XAUDIO2_VOICE_SENDS sends = {1, &send_desc}, no_sends = {0};
++    IXAudio2SubmixVoice *same_rate, *other_rate;
++    XAUDIO2_EFFECT_DESCRIPTOR effect;
++    XAUDIO2_EFFECT_CHAIN chain;
++    IXAudio2MasteringVoice *master;
++    IXAudio2SourceVoice *src;
++    WAVEFORMATEX fmt;
++    IUnknown *vumeter;
++    HRESULT hr;
++
++    hr = create_mastering_voice(xa, 2, &master);
++    ok(hr == S_OK, "CreateMasteringVoice failed: %08lx\n", hr);
++
++    fmt.wFormatTag = WAVE_FORMAT_PCM;
++    fmt.nChannels = 1;
++    fmt.nSamplesPerSec = 32000;
++    fmt.wBitsPerSample = 16;
++    fmt.nBlockAlign = fmt.nChannels * fmt.wBitsPerSample / 8;
++    fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * fmt.nBlockAlign;
++    fmt.cbSize = 0;
++
++#if XAUDIO2_VER <= 7
++    hr = CoCreateInstance(&CLSID_AudioVolumeMeter, NULL,
++            CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&vumeter);
++#else
++    hr = CreateAudioVolumeMeter(&vumeter);
++#endif
++    ok(hr == S_OK, "Got hr %#lx.\n", hr);
++
++    effect.InitialState = TRUE;
++    effect.OutputChannels = 1;
++    effect.pEffect = vumeter;
++    chain.EffectCount = 1;
++    chain.pEffectDescriptors = &effect;
++
++    hr = IXAudio2_CreateSubmixVoice(xa, &same_rate, 1, 32000, 0, 0, NULL, NULL);
++    ok(hr == S_OK, "CreateSubmixVoice failed: %08lx\n", hr);
++    hr = IXAudio2_CreateSubmixVoice(xa, &other_rate, 1, 20000, 0, 0, NULL, NULL);
++    ok(hr == S_OK, "CreateSubmixVoice failed: %08lx\n", hr);
++
++    hr = IXAudio2_CreateSourceVoice(xa, &src, &fmt, 0, 1.f, NULL, &no_sends, &chain);
++    ok(hr == S_OK, "CreateSourceVoice failed: %08lx\n", hr);
++
++    send_desc.pOutputVoice = (IXAudio2Voice *)same_rate;
++    hr = IXAudio2SourceVoice_SetOutputVoices(src, &sends);
++    todo_wine_if(XAUDIO2_VER >= 8) ok(hr == S_OK, "SetOutputVoices failed: %08lx\n", hr);
++
++    /* It keeps its rate when it loses its sends. */
++    hr = IXAudio2SourceVoice_SetOutputVoices(src, &no_sends);
++    ok(hr == S_OK, "SetOutputVoices failed: %08lx\n", hr);
++    hr = IXAudio2SourceVoice_SetOutputVoices(src, &sends);
++    todo_wine_if(XAUDIO2_VER >= 8) ok(hr == S_OK, "SetOutputVoices failed: %08lx\n", hr);
++
++    /* XAudio2 2.9 can change the rate of a voice with effects. */
++    send_desc.pOutputVoice = (IXAudio2Voice *)other_rate;
++    hr = IXAudio2SourceVoice_SetOutputVoices(src, &sends);
++    todo_wine_if(XAUDIO2_VER >= 8) ok(hr == (XAUDIO2_VER >= 8 ? S_OK : XAUDIO2_E_INVALID_CALL),
++            "SetOutputVoices returned %08lx\n", hr);
++
++    hr = IXAudio2SourceVoice_SetOutputVoices(src, NULL);
++    ok(hr == (XAUDIO2_VER >= 8 ? S_OK : XAUDIO2_E_INVALID_CALL), "SetOutputVoices returned %08lx\n", hr);
++
++    IXAudio2SourceVoice_DestroyVoice(src);
++    IXAudio2SubmixVoice_DestroyVoice(same_rate);
++    IXAudio2SubmixVoice_DestroyVoice(other_rate);
++    IXAudio2MasteringVoice_DestroyVoice(master);
++    IUnknown_Release(vumeter);
++}
++
+ static void test_flush(IXAudio2 *xa)
+ {
+     HRESULT hr;
+@@ -1555,6 +1630,7 @@ START_TEST(xaudio2)
+         test_buffer_callbacks(audio);
+         test_looping(audio);
+         test_submix(audio);
++        test_source_without_sends(audio);
+         test_flush(audio);
+         test_setchannelvolumes(audio);
+         test_wma_voice_without_com(audio);
+diff --git a/libs/faudio/src/FAudio_internal.c b/libs/faudio/src/FAudio_internal.c
+index aaa80511b6..e47a1e9a8b 100644
+--- a/libs/faudio/src/FAudio_internal.c
++++ b/libs/faudio/src/FAudio_internal.c
+@@ -643,8 +643,9 @@ static void FAudio_INTERNAL_DecodeBuffers(
+ 
+ 	LOG_FUNC_ENTER(voice->audio)
+ 
+-	/* This should never go past the max ratio size */
+-	FAudio_assert(*toDecode <= voice->src.decodeSamples);
++	/* The mixer has made room for this, and for the padding */
++	FAudio_assert(	(*toDecode + EXTRA_DECODE_PADDING) * voice->src.format->nChannels <=
++			voice->audio->decodeSamples	);
+ 
+ 	while (decoded < *toDecode && voice->src.queued_buffer_count)
+ 	{
+@@ -940,7 +941,6 @@ static void FAudio_INTERNAL_MixSource(FAudioSourceVoice *voice)
+ 	uint32_t mixed;
+ 	uint32_t oChan;
+ 	FAudioVoice *out;
+-	uint32_t outputRate;
+ 	double stepd;
+ 	float *finalSamples;
+ 
+@@ -952,16 +952,10 @@ static void FAudio_INTERNAL_MixSource(FAudioSourceVoice *voice)
+ 	/* Calculate the resample stepping value */
+ 	if (voice->src.resampleFreq != voice->src.freqRatio * voice->src.format->nSamplesPerSec)
+ 	{
+-		out = (voice->sends.SendCount == 0) ?
+-			voice->audio->master : /* Barf */
+-			voice->sends.pSends->pOutputVoice;
+-		outputRate = (out->type == FAUDIO_VOICE_MASTER) ?
+-			out->master.inputSampleRate :
+-			out->mix.inputSampleRate;
+ 		stepd = (
+ 			voice->src.freqRatio *
+ 			(double) voice->src.format->nSamplesPerSec /
+-			(double) outputRate
++			(double) voice->src.outputRate
+ 		);
+ 		voice->src.resampleStep = double_to_fixed(stepd);
+ 		voice->src.resampleFreq = voice->src.freqRatio * voice->src.format->nSamplesPerSec;
+@@ -1078,7 +1072,13 @@ static void FAudio_INTERNAL_MixSource(FAudioSourceVoice *voice)
+ 		return;
+ 	}
+ 
+-	/* Decode... */
++	/* Decode... The output samples were rounded up, which a high frequency
++	 * ratio multiplies past what the voice made room for.
++	 */
++	resize_decoded_audio_buffer(
++		voice->audio,
++		(uint32_t) (toDecode + EXTRA_DECODE_PADDING) * voice->src.format->nChannels
++	);
+ 	FAudio_INTERNAL_DecodeBuffers(voice, &toDecode);
+ 
+ 	/* Okay, we're done messing with client data */
+@@ -1802,9 +1802,23 @@ uint32_t FAudio_INTERNAL_VoiceOutputFrequency(
+ 
+ 	LOG_FUNC_ENTER(voice->audio)
+ 
+-	if ((pSendList == NULL) || (pSendList->SendCount == 0))
++	if (	voice->audio->version <= 7 &&
++		voice->type == FAUDIO_VOICE_SOURCE &&
++		pSendList != NULL &&
++		pSendList->SendCount == 0	)
+ 	{
+-		/* When we're deliberately given no sends, use master rate! */
++		/* A source without sends runs at its own rate. One that loses
++		 * its sends stays at the rate it had. XAudio2 2.9
++		 * does the same, but there a voice with effects can change its
++		 * rate afterwards, which we don't support.
++		 */
++		outSampleRate = (voice->src.outputRate != 0) ?
++			voice->src.outputRate :
++			voice->src.format->nSamplesPerSec;
++	}
++	else if ((pSendList == NULL) || (pSendList->SendCount == 0))
++	{
++		/* No list means the master. Without sends, use its rate too. */
+ 		FAudio_assert(voice->audio->master != NULL);
+ 		outSampleRate = voice->audio->master->master.inputSampleRate;
+ 	}
+@@ -1829,6 +1843,12 @@ uint32_t FAudio_INTERNAL_VoiceOutputFrequency(
+ 			return FAUDIO_E_INVALID_CALL;
+ 		}
+ 		voice->src.resampleSamples = newResampleSamples;
++		if (voice->src.outputRate != outSampleRate)
++		{
++			/* Have the mixer calculate the resample step again */
++			voice->src.outputRate = outSampleRate;
++			voice->src.resampleFreq = 0.0f;
++		}
+ 	}
+ 	else /* (voice->type == FAUDIO_VOICE_SUBMIX) */
+ 	{
+diff --git a/libs/faudio/src/FAudio_internal.h b/libs/faudio/src/FAudio_internal.h
+index 0bd70b4fa2..d3eeca7f00 100644
+--- a/libs/faudio/src/FAudio_internal.h
++++ b/libs/faudio/src/FAudio_internal.h
+@@ -511,6 +511,7 @@ struct FAudioVoice
+ 			uint32_t resampleSamples;
+ 
+ 			/* Resampler */
++			uint32_t outputRate;
+ 			float resampleFreq;
+ 			uint64_t resampleStep;
+ 			int64_t resampleOffset;

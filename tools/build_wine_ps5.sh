@@ -128,7 +128,8 @@ TARGETS="dlls/ntdll/ntdll.so dlls/win32u/win32u.so server/wineserver dlls/winevu
 # hooks and dispatch table capability checks come from the same source.
 # xaudio2_* and xactengine*: they link Wine's static FAudio, whose resampler
 # wrote past its buffer (patch 0972) and whose XACT engine read the properties
-# of a wave that had ended (patch 1084).
+# of a wave that had ended (patch 1084), and which refused to connect a source
+# with effects that had no sends before (patch 1086).
 # kernelbase: no debugger start in a title (patch 0971).
 # ntoskrnl.exe, winebus.sys and setupapi: the game hosts the controller's HID
 # drivers and installs them without a service manager (patches 0951-0954).
