@@ -60,6 +60,11 @@ void pw_spinner_draw(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t
     ring_over(pixels, width, height, stride, step, width / 2.0, height / 2.0, height / 14.0, height / 90.0);
 }
 
+void pw_spinner_draw_over(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step)
+{
+    ring_over(pixels, width, height, stride, step, width / 2.0, height * 0.82, height / 22.0, height / 140.0);
+}
+
 int pw_spinner_frame_blank(const uint8_t *pixels, uint32_t width, uint32_t height, uint32_t stride_bytes)
 {
     enum { COLUMNS = 32, ROWS = 18, LIMIT = 24, LIT = 8 };

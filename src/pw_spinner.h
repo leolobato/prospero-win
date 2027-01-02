@@ -19,6 +19,11 @@ enum { PW_SPINNER_WIDTH = 1920, PW_SPINNER_HEIGHT = 1080, PW_SPINNER_DOTS = 12, 
  * B,G,R,X image of width x height, stride pixels a row. */
 void pw_spinner_draw(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step);
 
+/* The same ring drawn over what the image already holds, lower down (its
+ * centre at 82% of the height) so the picture behind stays in view: for the
+ * loading screen with the game's art (pw_loading_art.h). */
+void pw_spinner_draw_over(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step);
+
 /* 1 when a B,G,R,X frame shows nothing: fewer than 8 of the points of a
  * 32 x 18 grid over it are more than 24 from black in any channel, so a
  * cursor or a stray pixel on black is still nothing. */
