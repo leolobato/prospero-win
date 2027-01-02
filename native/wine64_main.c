@@ -63,6 +63,7 @@
 #include "pw_title_publication_ps5_lock.h"
 #include "../src/pw_present.h"
 #include "../src/pw_spinner.h"
+#include "../src/pw_loading_art.h"
 #include "../src/pw_tsc_calibrate.h"
 #include "pw_wine_display.h"
 #include "../include/prospero_win.h"
@@ -1174,22 +1175,68 @@ static void hud_memory_tick(HudMemory *hm, const PwPrxDescriptor *ntdll,
  * frames until then are not shown. Half a second passes first, so a game
  * that is quick to show something never flashes it.
  */
-enum { PW_WINE64_SPINNER_DELAY_MS = 500, PW_WINE64_SPINNER_STEP_MS = 83,
+enum { PW_WINE64_SPINNER_DELAY_MS = 500, PW_WINE64_SPINNER_STEP_MS = 33,
        PW_WINE64_PRESENTING_MS = 1000 };
 typedef struct Loading {
     int content;               /* the game has shown something */
     uint32_t *pixels;          /* PW_SPINNER_WIDTH x PW_SPINNER_HEIGHT */
+    uint32_t *art;             /* the title's Home background, dimmed, same size; NULL: none */
     uint32_t step;
     uint64_t next_ns;
     uint64_t presenting_since;  /* the Vulkan driver busy without a pause, or 0 */
 } Loading;
 
-/* The game has shown something: no more spinner. */
+/* The game has shown something: no more spinner, and its images' memory is the
+ * game's. */
 static void loading_done(Loading *loading, const char *by)
 {
+    const size_t image = (size_t)PW_SPINNER_WIDTH * PW_SPINNER_HEIGHT * 4;
+
     if (loading->content) return;
     loading->content = 1;
+    if (loading->pixels) munmap(loading->pixels, image);
+    if (loading->art) munmap(loading->art, image);
+    loading->pixels = loading->art = NULL;
     PS5LOG_LOG("PW_WINE64 loading done by=%s spinner_steps=%u", by, loading->step);
+}
+
+/* The title's Home background for the loading screen (src/pw_loading_art.h),
+ * decoded once into art; it stays NULL for a title without one. */
+static void loading_art(Loading *loading)
+{
+    enum { DIM = 150, LIMIT = 24 * 1024 * 1024 };
+    static const char *const names[] = { "pic1.dds", "pic0.dds" };
+    const size_t image = (size_t)PW_SPINNER_WIDTH * PW_SPINNER_HEIGHT * 4;
+
+    for (size_t root = 0; root < sizeof(runtime_roots) / sizeof(runtime_roots[0]) && !loading->art; root++)
+        for (size_t n = 0; n < sizeof(names) / sizeof(names[0]) && !loading->art; n++) {
+            char path[PW_TITLE_SANDBOX_PATH_SIZE + 32];
+            struct stat st;
+            int fd;
+
+            snprintf(path, sizeof(path), "%s/sce_sys/%s", runtime_roots[root], names[n]);
+            if ((fd = open(path, O_RDONLY)) < 0) continue;
+            if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= LIMIT) {
+                uint8_t *file = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                uint32_t *art = mmap(NULL, image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                size_t got = 0;
+                ssize_t part;
+
+                while (file != MAP_FAILED && got < (size_t)st.st_size &&
+                       (part = read(fd, file + got, (size_t)st.st_size - got)) > 0)
+                    got += (size_t)part;
+                if (file != MAP_FAILED && art != MAP_FAILED &&
+                    pw_loading_art_decode(file, got, art, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, DIM) == 0) {
+                    loading->art = art;
+                    PS5LOG_LOG("PW_WINE64 loading art=%s", path);
+                } else if (art != MAP_FAILED) {
+                    munmap(art, image);
+                }
+                if (file != MAP_FAILED) munmap(file, (size_t)st.st_size);
+            }
+            close(fd);
+        }
+    if (!loading->art) PS5LOG_LOG("PW_WINE64 loading art=none");
 }
 
 /* The spinner's next image, or NULL when none is due. */
@@ -1207,9 +1254,16 @@ static const PwPresentFrame *loading_frame(Loading *loading, uint64_t now, uint6
             return NULL;
         }
         loading->pixels = pixels;
+        loading_art(loading);
     }
-    pw_spinner_draw(loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
-                    loading->step++);
+    if (loading->art) {
+        memcpy(loading->pixels, loading->art, (size_t)PW_SPINNER_WIDTH * PW_SPINNER_HEIGHT * 4);
+        pw_spinner_draw_over(loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
+                             loading->step++);
+    } else {
+        pw_spinner_draw(loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
+                        loading->step++);
+    }
     loading->next_ns = now + PW_WINE64_SPINNER_STEP_MS * 1000000ull;
     *frame = (PwPresentFrame){ (const uint8_t *)loading->pixels, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT,
                                PW_SPINNER_WIDTH * 4, PW_PRESENT_BGRX8 };

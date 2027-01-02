@@ -27,18 +27,27 @@ int main(void)
     memset(image, 0xab, sizeof(image));
     pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 0);
     brightest(&x, &y, &lit, &peak);
-    assert(peak == 255 && x >= 470 && x <= 490 && y < 270 && y > 220);
-    assert(image[0] == 0 && image[270 * PW_SPINNER_WIDTH + 480] == 0);
+    assert(peak == 255 && x >= PW_SPINNER_WIDTH / 2 - PW_SPINNER_HEIGHT / 72 && x <= PW_SPINNER_WIDTH / 2 + PW_SPINNER_HEIGHT / 72 &&
+           y < PW_SPINNER_HEIGHT / 2 && y > PW_SPINNER_HEIGHT / 2 - PW_SPINNER_HEIGHT / 10);
+    assert(image[0] == 0 && image[PW_SPINNER_HEIGHT / 2 * PW_SPINNER_WIDTH + PW_SPINNER_WIDTH / 2] == 0);
     assert((image[y * PW_SPINNER_WIDTH + x] & 0xffffff) == 0xffffff && !(image[y * PW_SPINNER_WIDTH + x] >> 24));
     lit0 = lit;
-    /* Three steps on, the bright dot is a quarter turn round: to the right. */
-    pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 3);
+    /* Three dots on, the bright dot is a quarter turn round: to the right. */
+    pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 3 * PW_SPINNER_SUBSTEPS);
     brightest(&x, &y, &lit, &peak);
-    assert(peak == 255 && x > 500 && y >= 260 && y <= 280 && lit == lit0);
+    assert(peak == 255 && x > PW_SPINNER_WIDTH / 2 + 20 && y >= PW_SPINNER_HEIGHT / 2 - PW_SPINNER_HEIGHT / 72 &&
+           y <= PW_SPINNER_HEIGHT / 2 + PW_SPINNER_HEIGHT / 72 && lit == lit0);
     /* The step wraps. */
-    pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, 3 + 12 * 1000);
+    pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH,
+                    (3 + 12 * 1000) * PW_SPINNER_SUBSTEPS);
     brightest(&x, &y, &lit, &peak);
-    assert(x > 500 && y >= 260 && y <= 280);
+    assert(x > PW_SPINNER_WIDTH / 2 + 20 && y >= PW_SPINNER_HEIGHT / 2 - PW_SPINNER_HEIGHT / 72 && y <= PW_SPINNER_HEIGHT / 2 + PW_SPINNER_HEIGHT / 72);
+
+    /* Between two dots the light is shared: no dot is at full brightness,
+     * and the picture differs from both neighbours. */
+    pw_spinner_draw(image, PW_SPINNER_WIDTH, PW_SPINNER_HEIGHT, PW_SPINNER_WIDTH, PW_SPINNER_SUBSTEPS / 2);
+    brightest(&x, &y, &lit, &peak);
+    assert(peak < 255 && peak > 200 && lit == lit0);
 
     /* Blank: black and near-black frames; not: the spinner, a white
      * frame, one lit pixel on the grid. */

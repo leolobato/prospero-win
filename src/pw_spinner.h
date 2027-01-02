@@ -3,18 +3,26 @@
 #define PW_SPINNER_H
 /*
  * What the title shows while a game loads: a ring of dots, one bright and
- * the ones behind it fading, on black. A game shows nothing for seconds
- * while Wine starts and it loads; the title shows this instead until the
- * game's first frame with content (pw_spinner_frame_blank).
+ * the ones behind it fading, on black. The dots have soft edges, and the
+ * light moves in PW_SPINNER_SUBSTEPS small steps from one dot to the next,
+ * so it turns smoothly. A game shows nothing for seconds while Wine starts
+ * and it loads; the title shows this instead until the game's first frame
+ * with content (pw_spinner_frame_blank).
  */
 #include <stddef.h>
 #include <stdint.h>
 
-enum { PW_SPINNER_WIDTH = 960, PW_SPINNER_HEIGHT = 540, PW_SPINNER_DOTS = 12 };
+/* The size of the title's own video output (PW_VIDEOOUT_PS5_WIDTH), so the picture is shown as it is, not scaled. */
+enum { PW_SPINNER_WIDTH = 1920, PW_SPINNER_HEIGHT = 1080, PW_SPINNER_DOTS = 12, PW_SPINNER_SUBSTEPS = 4 };
 
-/* Draw step (any number; one step moves the bright dot one place) into a
+/* Draw step (any number; PW_SPINNER_SUBSTEPS steps move the light one dot on) into a
  * B,G,R,X image of width x height, stride pixels a row. */
 void pw_spinner_draw(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step);
+
+/* The same ring drawn over what the image already holds, lower down (its
+ * centre at 82% of the height) so the picture behind stays in view: for the
+ * loading screen with the game's art (pw_loading_art.h). */
+void pw_spinner_draw_over(uint32_t *pixels, uint32_t width, uint32_t height, uint32_t stride, uint32_t step);
 
 /* 1 when a B,G,R,X frame shows nothing: fewer than 8 of the points of a
  * 32 x 18 grid over it are more than 24 from black in any channel, so a

@@ -331,8 +331,11 @@ tests/test_pw_wine_library.c
 native/pw_data_mount.c
 native/wine64_main.c
 src/pw_hid.c
+src/pw_loading_art.c
+src/pw_loading_art.h
 src/pw_spinner.c
 src/pw_spinner.h
+tests/test_pw_loading_art.c
 tests/test_pw_spinner.c
 src/pw_hid.h
 tests/test_pw_hid.c
