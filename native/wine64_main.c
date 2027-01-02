@@ -1174,7 +1174,7 @@ static void hud_memory_tick(HudMemory *hm, const PwPrxDescriptor *ntdll,
  * frames until then are not shown. Half a second passes first, so a game
  * that is quick to show something never flashes it.
  */
-enum { PW_WINE64_SPINNER_DELAY_MS = 500, PW_WINE64_SPINNER_STEP_MS = 83,
+enum { PW_WINE64_SPINNER_DELAY_MS = 500, PW_WINE64_SPINNER_STEP_MS = 33,
        PW_WINE64_PRESENTING_MS = 1000 };
 typedef struct Loading {
     int content;               /* the game has shown something */
@@ -1184,11 +1184,14 @@ typedef struct Loading {
     uint64_t presenting_since;  /* the Vulkan driver busy without a pause, or 0 */
 } Loading;
 
-/* The game has shown something: no more spinner. */
+/* The game has shown something: no more spinner, and its image's memory is the
+ * game's. */
 static void loading_done(Loading *loading, const char *by)
 {
     if (loading->content) return;
     loading->content = 1;
+    if (loading->pixels) munmap(loading->pixels, (size_t)PW_SPINNER_WIDTH * PW_SPINNER_HEIGHT * 4);
+    loading->pixels = NULL;
     PS5LOG_LOG("PW_WINE64 loading done by=%s spinner_steps=%u", by, loading->step);
 }
 
